@@ -1606,6 +1606,14 @@ impl<'a> Codegen<'a> {
         cleanup: &Deferred,
         scopes: &mut Scopes,
     ) -> Result<(), CodegenError> {
+        // Each exit repeats its pending cleanups, so exits and defers multiply.
+        // Stop once even optimization cannot bring the program within the
+        // artifact instruction limit.
+        if self.out.len() > 2 * crate::bytecode::LIMIT {
+            return Err(CodegenError::new(
+                "deferred cleanup repeated at each exit exceeds the bytecode instruction limit",
+            ));
+        }
         let index = self
             .active_defers
             .iter()

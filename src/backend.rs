@@ -197,6 +197,10 @@ impl Emitter {
         }
     }
 
+    pub fn len(&self) -> usize {
+        self.instructions.len()
+    }
+
     pub fn stack_depth(&self) -> usize {
         self.stack_depth
     }

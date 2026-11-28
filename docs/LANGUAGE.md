@@ -505,7 +505,10 @@ in declaration order in the declaration's environment. Defaults do not capture
 caller locals. Struct and enum payload constructors use these same rules. Native
 functions and existing receiver methods accept positional arguments only. Extension
 method calls may omit trailing parameters with defaults, evaluated after the receiver
-and explicit arguments.
+and explicit arguments. A default is expanded at each call which omits it, so it must
+not require itself again: `fn f(a: int = f())` is a compile error, while
+`fn f(a: int = f(a: 0))` supplies the argument and is valid. Nesting and total
+expansion are [bounded compiler inputs](RUNTIME.md).
 
 The last expression of a block without `;` is its result. A block without a tail
 has normal result nil. This is shared by functions, if/when/match, and try/catch.

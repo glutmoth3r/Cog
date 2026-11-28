@@ -49,6 +49,51 @@ fn default_values_may_call_their_owner_when_they_supply_the_default() {
     assert_eq!(output, "4 4 2\n");
 }
 
+/// A call to `f0` which expands `depth` default values inside each other.
+fn default_chain(depth: usize) -> String {
+    let last = depth - 1;
+    let mut chain = String::new();
+    for index in 0..last {
+        chain.push_str(&format!(
+            "fn f{index}(a: int = f{}()) -> int {{ a }}\n",
+            index + 1
+        ));
+    }
+    chain.push_str(&format!(
+        "fn f{last}(a: int = 9) -> int {{ a }}\nfn main() {{ io::println(f0()); }}"
+    ));
+    chain
+}
+
+#[test]
+fn default_values_nest_up_to_the_depth_limit() {
+    assert_eq!(run(&default_chain(64)), "9\n");
+    for depth in [65, 4000] {
+        let error = compile_error(&default_chain(depth));
+        assert!(
+            error.contains("error[E4003]: default value expansion depth limit exceeded"),
+            "{depth}: {error}"
+        );
+    }
+}
+
+#[test]
+fn exponential_default_expansions_are_diagnostics() {
+    let mut tree = String::new();
+    for index in 0..30 {
+        let next = index + 1;
+        tree.push_str(&format!(
+            "struct S{index} {{ a: S{next} = S{next}(), b: S{next} = S{next}() }}\n"
+        ));
+    }
+    tree.push_str("struct S30 { a: int = 1 }\nfn main() { S0(); }");
+    let error = compile_error(&tree);
+    assert!(
+        error.contains("default value expansion work limit exceeded"),
+        "{error}"
+    );
+}
+
 #[test]
 fn many_defers_run_in_reverse_order() {
     let count = 600;
@@ -61,6 +106,36 @@ fn many_defers_run_in_reverse_order() {
     }
     body.push('}');
     assert_eq!(run(&body), format!("{count}\n"));
+}
+
+#[test]
+fn repeated_propagation_inside_cleanups_is_a_diagnostic() {
+    for count in [70, 600] {
+        let body = format!(
+            "fn main() {{ {} }}",
+            "defer { io::println(1)!!; } ".repeat(count)
+        );
+        let error = compile_error(&body);
+        assert!(
+            error.contains("error[E4003]: deferred cleanup expansion limit exceeded"),
+            "{error}"
+        );
+    }
+    let output = run("fn main() { defer { io::println(1)!!; } defer { io::println(2)!!; } }");
+    assert_eq!(output, "2\n1\n");
+}
+
+#[test]
+fn exits_repeating_cleanups_stop_at_the_instruction_limit() {
+    let body = format!(
+        "fn main() {{ var x = 0; const stop = x == 1; {} }}",
+        "defer { x += 1; } if stop { return; } ".repeat(300)
+    );
+    let error = compile_error(&body);
+    assert!(
+        error.contains("exceeds the bytecode instruction limit"),
+        "{error}"
+    );
 }
 
 #[test]

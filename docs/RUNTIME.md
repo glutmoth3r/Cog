@@ -16,6 +16,24 @@ budgets. KDL configuration is limited to 256 KiB and 64 nesting levels, includin
 nested comments and slashdash prefixes, before entering the KDL parser. These
 budgets do not establish a whole-process memory guarantee.
 
+Defaults and cleanup expand in place, so their expansion is bounded too:
+
+| Expansion | Limit | Diagnostic |
+| --- | --- | --- |
+| Default values expanding inside each other | 64 levels | `E4003` |
+| Default values expanded by one analysis pass | 1,000,000 | `E4003` |
+| Deferred cleanups expanding inside each other | 64 levels | `E4003` |
+| Deferred cleanups expanded by one analysis pass | 1,000,000 | `E4003` |
+| Instructions already generated when another cleanup starts | 2,000,000 | `E3000` |
+
+An analysis pass covers one function body, or the check of all declared defaults;
+a loop body analyzed again counts its expansions again.
+A default value which reaches itself is also rejected with `E4003`. Every exit
+repeats the pending `defer` blocks, including an exit such as `!!` inside another
+cleanup, so exits and `defer` blocks multiply. The last limit applies before
+optimization and is twice the 1,000,000 instructions an artifact may hold. These
+limits are fixed and have no configuration.
+
 ```text
 UTF-8 source → recovering lexer/parser → module/name resolution → semantic checking
              → direct instruction emission → .cogb → validated loader/linker → VM

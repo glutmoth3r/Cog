@@ -4,6 +4,12 @@ use crate::ast::*;
 use crate::diagnostic::{Diagnostic, SourceSpan};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+// Nested defaults recurse through checking and code generation.
+const MAX_DEFAULT_DEPTH: usize = 64;
+// An exit inside a cleanup repeats the older cleanups, so every further level
+// at least doubles the generated code.
+const MAX_CLEANUP_DEPTH: usize = 64;
+
 pub(crate) fn expr_id(expr: &Expr) -> usize {
     expr.node() as *const Expr as usize
 }
@@ -348,8 +354,13 @@ struct Pass<'a> {
     generic_template: bool,
     // Summaries read by this pass, used to skip unchanged fixed-point work.
     dependencies: BTreeSet<String>,
-    // Defaults being expanded into the current call.
+    // Defaults being expanded into the current call, and all expansions so far.
     expanding: Vec<usize>,
+    expansions: usize,
+    // Cleanups being analyzed inside each other, and all of them so far.
+    cleanup_depth: usize,
+    cleanups: usize,
+    cleanup_limited: bool,
 }
 
 pub(crate) fn check(program: &Program, facts: &Facts) -> Vec<Diagnostic> {
@@ -557,6 +568,10 @@ impl<'a> Pass<'a> {
             generic_template: false,
             dependencies: BTreeSet::new(),
             expanding: Vec::new(),
+            expansions: 0,
+            cleanup_depth: 0,
+            cleanups: 0,
+            cleanup_limited: false,
         }
     }
     /// Analyzes a default at a call which omits it. Defaults expand in place, so
@@ -564,11 +579,22 @@ impl<'a> Pass<'a> {
     /// its diagnostic stops compilation before code generation repeats it.
     fn default_value(&mut self, default: &'a Expr) -> Access {
         let id = expr_id(default);
-        if self.expanding.contains(&id) {
+        self.expansions = self.expansions.saturating_add(1);
+        let error = if self.expanding.contains(&id) {
+            Some("default value expands itself recursively")
+        } else if self.expanding.len() >= MAX_DEFAULT_DEPTH {
+            Some("default value expansion depth limit exceeded")
+        } else if self.expansions > crate::bytecode::LIMIT {
+            // Every expansion emits at least one instruction.
+            Some("default value expansion work limit exceeded")
+        } else {
+            None
+        };
+        if let Some(message) = error {
             if self.emit {
                 self.diagnostics.push(Diagnostic::new(
                     "E4003",
-                    "default value expands itself recursively",
+                    message,
                     default.span().cloned().or_else(|| self.location.clone()),
                 ));
             }
@@ -931,12 +957,43 @@ impl<'a> Pass<'a> {
     fn cleanup(&mut self, from: usize) {
         while self.state.defers.len() > from {
             let deferred = self.state.defers.pop().unwrap();
+            if !self.enter_cleanup(deferred.body) {
+                continue;
+            }
             let scopes = std::mem::replace(&mut self.state.scopes, deferred.scopes);
             let loops = std::mem::take(&mut self.loops);
             self.block(deferred.body);
             self.loops = loops;
             self.state.scopes = scopes;
+            self.cleanup_depth -= 1;
         }
+    }
+    /// Exits run pending cleanups in place, here and in generated code. This
+    /// phase meets the paths first, so it stops an expansion that cannot be
+    /// compiled instead of following it.
+    fn enter_cleanup(&mut self, body: &Block) -> bool {
+        if self.cleanup_limited {
+            return false;
+        }
+        self.cleanups = self.cleanups.saturating_add(1);
+        if self.cleanup_depth < MAX_CLEANUP_DEPTH && self.cleanups <= crate::bytecode::LIMIT {
+            self.cleanup_depth += 1;
+            return true;
+        }
+        self.cleanup_limited = true;
+        if self.emit {
+            self.diagnostics.push(Diagnostic::new(
+                "E4003",
+                "deferred cleanup expansion limit exceeded",
+                body.stmts
+                    .first()
+                    .and_then(Stmt::span)
+                    .or_else(|| body.tail.as_deref().and_then(Expr::span))
+                    .cloned()
+                    .or_else(|| self.location.clone()),
+            ));
+        }
+        false
     }
     fn block(&mut self, block: &'a Block) -> Access {
         let base = self.state.defers.len();
