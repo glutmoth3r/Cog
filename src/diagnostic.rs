@@ -8,6 +8,10 @@ use std::ops::Range;
 use std::rc::Rc;
 
 const LINE_INDEX_BLOCK_BYTES: usize = 4096;
+// Source context shown around a highlight. Every diagnostic repeats it, so it
+// stays bounded even when the whole source is one line.
+const EXCERPT_LEAD_CHARS: usize = 40;
+const EXCERPT_CHARS: usize = 160;
 
 /// Immutable source ownership survives AST cloning, linking and lowering.
 #[derive(Debug, PartialEq)]
@@ -110,11 +114,28 @@ impl SourceFile {
         (line, column, line_start)
     }
 
-    fn line_end(&self, offset: usize) -> usize {
-        self.text.as_bytes()[offset..]
-            .iter()
-            .position(|byte| *byte == b'\n')
-            .map_or(self.text.len(), |distance| offset + distance)
+    /// Start of the bounded context before `start`, and the elision marker
+    /// when that cuts off the beginning of its line.
+    fn excerpt_start(&self, line_start: usize, start: usize) -> (usize, &'static str) {
+        let from = self.text[line_start..start]
+            .char_indices()
+            .rev()
+            .nth(EXCERPT_LEAD_CHARS - 1)
+            .map_or(line_start, |(offset, _)| line_start + offset);
+        (from, if from > line_start { "..." } else { "" })
+    }
+
+    /// End of at most `limit` characters from `from` on the same line, and the
+    /// elision marker when the line continues.
+    fn excerpt_end(&self, from: usize, limit: usize) -> (usize, &'static str) {
+        self.text[from..]
+            .char_indices()
+            .enumerate()
+            .find(|(count, (_, character))| *character == '\n' || *count == limit)
+            .map_or((self.text.len(), ""), |(_, (offset, character))| {
+                let marker = if character == '\n' { "" } else { "..." };
+                (from + offset, marker)
+            })
     }
 
     fn byte_boundary(&self, offset: usize) -> usize {
@@ -240,24 +261,9 @@ impl std::fmt::Display for Diagnostic {
             let start = span.source.byte_boundary(span.range.start);
             let (line, column, line_start) = span.source.line_info(start);
             writeln!(f, " --> {}:{line}:{column}", span.source.name)?;
-            let line_end = span.source.line_end(start);
-            // Bound repeated source context and underline allocation even for
-            // a source-sized single line. Coordinates still name the full source.
-            let excerpt_start = span.source.text[line_start..start]
-                .char_indices()
-                .rev()
-                .nth(39)
-                .map_or(line_start, |(offset, _)| line_start + offset);
-            let excerpt_end = span.source.text[excerpt_start..line_end]
-                .char_indices()
-                .nth(160)
-                .map_or(line_end, |(offset, _)| excerpt_start + offset);
-            let prefix = if excerpt_start > line_start {
-                "..."
-            } else {
-                ""
-            };
-            let suffix = if excerpt_end < line_end { "..." } else { "" };
+            // Coordinates still name the full source.
+            let (excerpt_start, prefix) = span.source.excerpt_start(line_start, start);
+            let (excerpt_end, suffix) = span.source.excerpt_end(excerpt_start, EXCERPT_CHARS);
             let text = &span.source.text[excerpt_start..excerpt_end];
             let highlight_end = span
                 .source
@@ -293,26 +299,24 @@ fn write_suggestion(
     let source = &suggestion.span.source;
     let start = source.byte_boundary(suggestion.span.range.start);
     let end = source.byte_boundary(suggestion.span.range.end).max(start);
-    let line_start = source.text[..start]
-        .rfind('\n')
-        .map_or(0, |offset| offset + 1);
-    let line_end = source.line_end(start);
-    if end > line_end {
+    if source.text[start..end].contains('\n') {
         return Ok(());
     }
-    let Some(prefix) = source.text.get(line_start..start) else {
-        return Ok(());
-    };
-    let Some(suffix) = source.text.get(end..line_end) else {
-        return Ok(());
-    };
-    let (line, _) = source.line_column(start);
+    let (line, _, line_start) = source.line_info(start);
+    let (from, lead) = source.excerpt_start(line_start, start);
+    let (to, tail) = source.excerpt_end(end, EXCERPT_CHARS - EXCERPT_LEAD_CHARS);
+    let prefix = &source.text[from..start];
+    let suffix = &source.text[end..to];
     writeln!(f, "   |")?;
-    writeln!(f, " {line} | {prefix}{}{suffix}", suggestion.replacement)?;
+    writeln!(
+        f,
+        " {line} | {lead}{prefix}{}{suffix}{tail}",
+        suggestion.replacement
+    )?;
     writeln!(
         f,
         "   | {}{}",
-        " ".repeat(prefix.chars().count()),
+        " ".repeat(lead.len() + prefix.chars().count()),
         "^".repeat(suggestion.replacement.chars().count().max(1))
     )
 }
@@ -337,6 +341,25 @@ mod tests {
         .to_string();
         assert!(rendered.contains(&format!("many-lines.cog:{SOURCE_BYTES}:1")));
         assert!(rendered.len() < 256);
+    }
+
+    #[test]
+    fn suggestion_on_a_source_sized_line_renders_a_bounded_excerpt() {
+        let padding = "€".repeat(100_000);
+        let source = SourceFile::new("wide.cog", format!("{padding}oops{padding}\nlast"));
+        let span = source.span(padding.len()..padding.len() + 4);
+        let rendered = Diagnostic::new("E2001", "type mismatch", Some(span.clone()))
+            .suggestion(DiagnosticSuggestion {
+                message: "replace it".into(),
+                span,
+                replacement: "fine".into(),
+            })
+            .to_string();
+        assert!(rendered.len() < 4096, "{}", rendered.len());
+        let context = "€".repeat(40);
+        assert!(rendered.contains(&format!(" 1 | ...{context}fine€")));
+        assert!(rendered.contains(&format!("   | {}^^^^\n", " ".repeat(43))));
+        assert!(!rendered.contains("last"));
     }
 
     #[test]

@@ -1,0 +1,140 @@
+//! Adversarial source sizes which once overflowed the compiler stack or ran
+//! without bound. Accepted programs are also run through an artifact round trip.
+use cog::{bytecode, interpreter, project};
+
+fn source(body: &str) -> String {
+    format!("@!include(\"std\") use io; use err::Error;\n{body}")
+}
+
+fn compile_error(body: &str) -> String {
+    project::compile_source("scaling.cog", &source(body))
+        .err()
+        .unwrap_or_else(|| panic!("expected a compile error"))
+}
+
+fn run(body: &str) -> String {
+    let compiled =
+        project::compile_source("scaling.cog", &source(body)).unwrap_or_else(|e| panic!("{e}"));
+    let decoded = bytecode::decode(&bytecode::encode(&compiled).unwrap()).unwrap();
+    let mut output = Vec::new();
+    interpreter::run_with(&decoded, &mut output).unwrap();
+    String::from_utf8(output).unwrap()
+}
+
+#[test]
+fn self_expanding_default_values_are_diagnostics() {
+    for body in [
+        "struct S { a: int = S().a } fn main() { S(); }",
+        "struct S { a: S = S() } fn main() {}",
+        "fn f(a: int = f()) -> int { a } fn main() { f(); }",
+        "fn f(a: int = g()) -> int { a } fn g(b: int = f()) -> int { b } fn main() {}",
+        "fn f(g: fn() -> int = fn() -> int { f() }) -> int { 7 } fn main() { f(); }",
+    ] {
+        let error = compile_error(body);
+        assert!(
+            error.contains("error[E4003]: default value expands itself recursively"),
+            "{body}: {error}"
+        );
+    }
+}
+
+#[test]
+fn default_values_may_call_their_owner_when_they_supply_the_default() {
+    let output = run(r#"
+        fn f(a: int = f(a: 4)) -> int { a }
+        struct Node { value: int = f(), next: int = Leaf().value }
+        struct Leaf { value: int = 2 }
+        fn main() { const node = Node(); io::println($"{f()} {node.value} {node.next}"); }
+    "#);
+    assert_eq!(output, "4 4 2\n");
+}
+
+#[test]
+fn many_defers_run_in_reverse_order() {
+    let count = 600;
+    let mut body = String::from("fn main() { var order = 0; defer { io::println(order); }\n");
+    for index in 0..count {
+        body.push_str(&format!(
+            "defer {{ if order == {} {{ order += 1; }} }}\n",
+            count - 1 - index
+        ));
+    }
+    body.push('}');
+    assert_eq!(run(&body), format!("{count}\n"));
+}
+
+#[test]
+fn effects_cross_a_long_call_chain() {
+    let count = 1500;
+    let mut chain = String::new();
+    for index in 0..count {
+        chain.push_str(&format!(
+            "fn f{index}(items: int[]) {{ f{}(items); }}\n",
+            index + 1
+        ));
+    }
+    chain.push_str(&format!(
+        "fn f{count}(items: int[]) {{ items.append(2); }}\n"
+    ));
+    let accepted =
+        format!("{chain}fn main() {{ var items = [1]; f0(items); io::println(items); }}");
+    assert_eq!(run(&accepted), "[1, 2]\n");
+    let rejected = format!("{chain}fn main() {{ const items = [1]; f0(items); }}");
+    let error = compile_error(&rejected);
+    assert!(
+        error.contains("cannot mutate through const/read-only access from `items`"),
+        "{error}"
+    );
+}
+
+#[test]
+fn reversed_global_chains_initialize_in_dependency_order() {
+    let count = 1500;
+    let mut globals = String::new();
+    for index in 0..count {
+        globals.push_str(&format!("const g{index}: int = g{};\n", index + 1));
+    }
+    let accepted = format!("{globals}const g{count}: int = 7;\nfn main() {{ io::println(g0); }}");
+    assert_eq!(run(&accepted), "7\n");
+
+    let cyclic = format!("{globals}const g{count}: int = g0;\nfn main() {{}}");
+    let error = compile_error(&cyclic);
+    assert!(
+        error.contains("cyclic global initialization: g0 -> g1 -> ")
+            && error.contains(" -> ... -> ")
+            && error.contains(&format!("g{count} -> g0")),
+        "{error}"
+    );
+    assert!(error.len() < 4096, "{}", error.len());
+}
+
+#[test]
+fn large_bigint_constant_chains_are_computed_at_run_time() {
+    let mut body = String::from("const a0: bigint = 99999999999999999999;\n");
+    for index in 1..30 {
+        let previous = index - 1;
+        body.push_str(&format!(
+            "const a{index}: bigint = a{previous} * a{previous};\n"
+        ));
+    }
+    // Folding the whole chain would need hundreds of millions of digits. Only
+    // the artifact is built here; running it is up to the host's limits.
+    let compiled =
+        project::compile_source("scaling.cog", &source(&format!("{body}fn main() {{}}")))
+            .unwrap_or_else(|e| panic!("{e}"));
+    let encoded = bytecode::encode(&compiled).unwrap();
+    assert!(encoded.len() < 1 << 20, "{}", encoded.len());
+
+    let output = run(r#"
+        const a: bigint = 99999999999999999999;
+        const b: bigint = a * a;
+        fn main() { io::println(b * b); }
+    "#);
+    assert_eq!(
+        output,
+        format!(
+            "{}\n",
+            num_bigint::BigInt::from(99999999999999999999_u128).pow(4)
+        )
+    );
+}

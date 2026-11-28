@@ -21,6 +21,7 @@ const MAX_MATERIALIZATION_DEPTH: usize = 48;
 const MAX_FUNCTION_CALL_DEPTH: usize = 128;
 const MAX_STRING_BYTES: usize = 1_000_000;
 const MAX_SCALAR_FOLD_NODES: usize = 64;
+const MAX_SCALAR_FOLD_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_COMPTIME_ARRAY_STACK_ITEMS: usize = 128;
 
 #[derive(Clone, Debug)]
@@ -296,7 +297,8 @@ pub(crate) fn fold_scalar_expression(expr: &Expr) -> Option<crate::value::Value>
 }
 
 /// Fold a closed scalar or BigInt expression for runtime bytecode generation.
-/// BigInt work stays bounded by the comptime evaluator's allocation budget.
+/// Folding is only an optimization: a large BigInt stays a runtime computation
+/// instead of slowing compilation and growing the artifact with every constant.
 pub(crate) fn fold_constant_expression(expr: &Expr) -> Option<crate::value::Value> {
     fold_constant_expression_inner(expr, true)
 }
@@ -311,7 +313,10 @@ fn fold_constant_expression_inner(expr: &Expr, allow_bigint: bool) -> Option<cra
     let functions = HashMap::new();
     let constructors = HashMap::new();
     let types = HashMap::new();
-    let mut budget = Budget::default();
+    let mut budget = Budget {
+        allocated: crate::ast_budget::MAX_COST - MAX_SCALAR_FOLD_BYTES,
+        ..Budget::default()
+    };
     let mut context = EvalContext {
         globals: &globals,
         functions: &functions,
@@ -4124,6 +4129,14 @@ fn replace_value_statement(statement: &mut Stmt, value: Expr) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_constant_folding_skips_bigints_over_its_allocation_budget() {
+        let small = Expr::BigInt(BigInt::from(123));
+        let large = Expr::BigInt(BigInt::from(1) << (MAX_SCALAR_FOLD_BYTES * 8));
+        assert!(fold_constant_expression(&small).is_some());
+        assert!(fold_constant_expression(&large).is_none());
+    }
 
     fn evaluate_for_test(
         expr: &Expr,

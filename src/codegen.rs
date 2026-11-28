@@ -734,7 +734,8 @@ struct GlobalSig {
 struct Deferred {
     id: Label,
     body: std::ptr::NonNull<Block>,
-    scopes: Scopes,
+    // Shared: the pending list is copied for every following statement.
+    scopes: std::rc::Rc<Scopes>,
 }
 
 #[derive(Clone)]
@@ -1517,7 +1518,7 @@ impl<'a> Codegen<'a> {
                     let cleanup = Deferred {
                         id: self.fresh_label("defer"),
                         body: std::ptr::NonNull::from(body),
-                        scopes: scopes.clone(),
+                        scopes: std::rc::Rc::new(scopes.clone()),
                     };
                     local_deferred.push(cleanup.clone());
                     deferred.push(cleanup);
@@ -1621,7 +1622,7 @@ impl<'a> Codegen<'a> {
                 .take()
                 .and_then(|handler| handler.parent.map(|parent| *parent));
         }
-        let saved = std::mem::replace(scopes, cleanup.scopes.clone());
+        let saved = std::mem::replace(scopes, Scopes::clone(&cleanup.scopes));
         scopes.next_slot = saved.next_slot.max(scopes.next_slot);
         let saved_boundary = self.cleanup_boundary.clone();
         let boundary = if let Some(primary_slot) = self.cleanup_primary {
@@ -1739,7 +1740,7 @@ impl<'a> Codegen<'a> {
                 deferred.push(Deferred {
                     id: self.fresh_label("defer"),
                     body: std::ptr::NonNull::from(body),
-                    scopes: scopes.clone(),
+                    scopes: std::rc::Rc::new(scopes.clone()),
                 });
             }
             Stmt::Try {

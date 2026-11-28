@@ -321,10 +321,17 @@ enum Iteration<'a> {
         collection: Access,
     },
 }
-struct Pass<'a> {
-    facts: &'a Facts,
+/// Declarations every pass reads. A pass borrows them: copying them per function
+/// made checking quadratic in the number of declarations.
+struct Declarations<'a> {
     functions: HashMap<String, &'a FunctionDecl>,
     constructors: HashMap<String, &'a [StructField]>,
+    globals: Vec<&'a Item>,
+    generic_mutating_targets: HashMap<String, BTreeSet<String>>,
+}
+struct Pass<'a> {
+    facts: &'a Facts,
+    declarations: &'a Declarations<'a>,
     summaries: &'a BTreeMap<String, Summary>,
     state: State<'a>,
     summary: Summary,
@@ -337,11 +344,12 @@ struct Pass<'a> {
     location: Option<SourceSpan>,
     persistent: BTreeSet<Root>,
     observations: Vec<State<'a>>,
-    generic_mutating_targets: HashMap<String, BTreeSet<String>>,
     generic_mutating_methods: HashMap<String, BTreeSet<String>>,
     generic_template: bool,
     // Summaries read by this pass, used to skip unchanged fixed-point work.
     dependencies: BTreeSet<String>,
+    // Defaults being expanded into the current call.
+    expanding: Vec<usize>,
 }
 
 pub(crate) fn check(program: &Program, facts: &Facts) -> Vec<Diagnostic> {
@@ -392,47 +400,49 @@ pub(crate) fn check(program: &Program, facts: &Facts) -> Vec<Diagnostic> {
         .keys()
         .map(|name| (name.clone(), Summary::default()))
         .collect();
+    let declarations = Declarations {
+        functions,
+        constructors,
+        globals: program
+            .items
+            .iter()
+            .filter(|item| matches!(item, Item::GlobalConst { .. } | Item::GlobalVar { .. }))
+            .collect(),
+        generic_mutating_targets,
+    };
+    let functions = &declarations.functions;
     // Monotone fixed point, including mutually recursive helpers. Effects are
     // compiler data, not mandatory source annotations or runtime string lookup.
     // A pass is a deterministic function of the summaries it reads. A function
     // whose dependencies did not change would recompute the summary already
     // joined into its entry, so only functions reading changed summaries rerun.
-    let mut dependencies: HashMap<&str, BTreeSet<String>> = HashMap::new();
-    let mut changed: Option<BTreeSet<String>> = None;
-    loop {
-        let mut next = summaries.clone();
-        for function in functions.values() {
-            if let (Some(changed), Some(read)) =
-                (&changed, dependencies.get(function.name.as_str()))
-                && read.is_disjoint(changed)
-            {
-                continue;
+    // Each round reads the previous round's summaries and touches only the
+    // functions it reruns, so a long call chain does not cost a whole-program
+    // sweep or copy per link.
+    let mut readers: HashMap<String, BTreeSet<&str>> = HashMap::new();
+    let mut pending: BTreeSet<&str> = functions.keys().map(String::as_str).collect();
+    while !pending.is_empty() {
+        let mut updates = Vec::new();
+        for name in pending {
+            let mut p = Pass::new(facts, &declarations, &summaries, false);
+            p.globals();
+            p.function(functions[name]);
+            for read in p.dependencies {
+                readers.entry(read).or_default().insert(name);
             }
-            let mut p = Pass::new(
-                facts,
-                &functions,
-                &constructors,
-                &summaries,
-                &generic_mutating_targets,
-                false,
-            );
-            p.globals(program);
-            p.function(function);
-            dependencies.insert(function.name.as_str(), std::mem::take(&mut p.dependencies));
-            next.entry(function.name.clone())
-                .or_default()
-                .join(p.summary);
+            let mut joined = summaries[name].clone();
+            joined.join(p.summary);
+            if joined != summaries[name] {
+                updates.push((name, joined));
+            }
         }
-        let difference: BTreeSet<String> = next
-            .iter()
-            .filter(|(name, summary)| summaries.get(*name) != Some(*summary))
-            .map(|(name, _)| name.clone())
-            .collect();
-        if difference.is_empty() {
-            break;
+        pending = BTreeSet::new();
+        for (name, summary) in updates {
+            if let Some(read_by) = readers.get(name) {
+                pending.extend(read_by);
+            }
+            summaries.insert(name.to_owned(), summary);
         }
-        changed = Some(difference);
-        summaries = next;
     }
     let mut all_locals = BTreeMap::new();
     let mut mutated = BTreeSet::new();
@@ -446,15 +456,8 @@ pub(crate) fn check(program: &Program, facts: &Facts) -> Vec<Diagnostic> {
         // interprocedural analysis, but diagnostics are emitted for concrete
         // declarations after their effects can be resolved.
         let template = !function.type_params.is_empty();
-        let mut p = Pass::new(
-            facts,
-            &functions,
-            &constructors,
-            &summaries,
-            &generic_mutating_targets,
-            !template,
-        );
-        p.globals(program);
+        let mut p = Pass::new(facts, &declarations, &summaries, !template);
+        p.globals();
         p.function(function);
         if template {
             // A template treats every type-parameter value as a possible
@@ -474,23 +477,17 @@ pub(crate) fn check(program: &Program, facts: &Facts) -> Vec<Diagnostic> {
         attempted.extend(p.attempted);
     }
     // Also check defaults never used by a call and global initializer effects.
-    let mut p = Pass::new(
-        facts,
-        &functions,
-        &constructors,
-        &summaries,
-        &generic_mutating_targets,
-        true,
-    );
-    p.globals(program);
-    for fields in constructors
+    let mut p = Pass::new(facts, &declarations, &summaries, true);
+    p.globals();
+    for fields in declarations
+        .constructors
         .values()
         .copied()
         .chain(functions.values().map(|f| f.params.as_slice()))
     {
         for field in fields {
             if let Some(expr) = &field.default {
-                p.expr(expr);
+                p.default_value(expr);
                 p.state.alive = true;
             }
         }
@@ -537,16 +534,13 @@ pub(crate) fn check(program: &Program, facts: &Facts) -> Vec<Diagnostic> {
 impl<'a> Pass<'a> {
     fn new(
         facts: &'a Facts,
-        functions: &HashMap<String, &'a FunctionDecl>,
-        constructors: &HashMap<String, &'a [StructField]>,
+        declarations: &'a Declarations<'a>,
         summaries: &'a BTreeMap<String, Summary>,
-        generic_mutating_targets: &HashMap<String, BTreeSet<String>>,
         emit: bool,
     ) -> Self {
         Self {
             facts,
-            functions: functions.clone(),
-            constructors: constructors.clone(),
+            declarations,
             summaries,
             state: State::default(),
             summary: Summary::default(),
@@ -559,11 +553,33 @@ impl<'a> Pass<'a> {
             location: None,
             persistent: BTreeSet::new(),
             observations: vec![],
-            generic_mutating_targets: generic_mutating_targets.clone(),
             generic_mutating_methods: HashMap::new(),
             generic_template: false,
             dependencies: BTreeSet::new(),
+            expanding: Vec::new(),
         }
+    }
+    /// Analyzes a default at a call which omits it. Defaults expand in place, so
+    /// this is the first phase to meet a default that has no finite expansion;
+    /// its diagnostic stops compilation before code generation repeats it.
+    fn default_value(&mut self, default: &'a Expr) -> Access {
+        let id = expr_id(default);
+        if self.expanding.contains(&id) {
+            if self.emit {
+                self.diagnostics.push(Diagnostic::new(
+                    "E4003",
+                    "default value expands itself recursively",
+                    default.span().cloned().or_else(|| self.location.clone()),
+                ));
+            }
+            return Access::default();
+        }
+        self.expanding.push(id);
+        let scopes = std::mem::replace(&mut self.state.scopes, vec![HashMap::new()]);
+        let value = self.expr(default);
+        self.state.scopes = scopes;
+        self.expanding.pop();
+        value
     }
     fn summary_for(&mut self, name: &str) -> Option<&'a Summary> {
         let summary = self.summaries.get(name);
@@ -614,8 +630,9 @@ impl<'a> Pass<'a> {
             .rev()
             .find_map(|s| s.get(name).copied())
     }
-    fn globals(&mut self, program: &'a Program) {
-        for item in &program.items {
+    fn globals(&mut self) {
+        let declarations = self.declarations;
+        for item in &declarations.globals {
             if let Item::GlobalConst { name, .. } | Item::GlobalVar { name, .. } = item {
                 self.state.globals.insert(
                     name.clone(),
@@ -627,7 +644,7 @@ impl<'a> Pass<'a> {
                 );
             }
         }
-        for item in &program.items {
+        for item in &declarations.globals {
             if let Item::GlobalConst { name, value, .. } | Item::GlobalVar { name, value, .. } =
                 item
             {
@@ -655,7 +672,11 @@ impl<'a> Pass<'a> {
                 let Some(ty) = &parameter.ty else {
                     continue;
                 };
-                if let Some(methods) = self.generic_mutating_targets.get(&ty.canonical()) {
+                if let Some(methods) = self
+                    .declarations
+                    .generic_mutating_targets
+                    .get(&ty.canonical())
+                {
                     self.generic_mutating_methods
                         .insert(parameter.name.clone(), methods.clone());
                 }
@@ -1842,13 +1863,15 @@ impl<'a> Pass<'a> {
                     call_arguments.push(value);
                     call_arguments.extend(arguments);
                     let name = name.clone();
-                    if let Some(fields) = self.functions.get(&name).map(|f| f.params.as_slice()) {
+                    if let Some(fields) = self
+                        .declarations
+                        .functions
+                        .get(&name)
+                        .map(|f| f.params.as_slice())
+                    {
                         for field in fields.iter().skip(call_arguments.len()) {
                             if let Some(default) = &field.default {
-                                let scopes =
-                                    std::mem::replace(&mut self.state.scopes, vec![HashMap::new()]);
-                                call_arguments.push(self.expr(default));
-                                self.state.scopes = scopes;
+                                call_arguments.push(self.default_value(default));
                             }
                         }
                     }
@@ -1962,10 +1985,14 @@ impl<'a> Pass<'a> {
                 // Propagation may exit here; inspect cleanup with this state,
                 // while keeping the normal successor and its unchanged value.
                 if self.state.alive {
-                    let saved = self.state.clone();
+                    // Only cleanup changes the state, and the copy is as large
+                    // as every binding and heap cell.
+                    let saved = (!self.state.defers.is_empty()).then(|| self.state.clone());
                     self.cleanup(0);
                     self.save_heap();
-                    self.state = saved;
+                    if let Some(saved) = saved {
+                        self.state = saved;
+                    }
                 }
                 self.summary.returns |= entered;
                 result
@@ -2151,10 +2178,11 @@ impl<'a> Pass<'a> {
             .map_or(name, String::as_str)
             .to_owned();
         let fields = self
+            .declarations
             .functions
             .get(&name)
             .map(|f| f.params.as_slice())
-            .or_else(|| self.constructors.get(&name).copied());
+            .or_else(|| self.declarations.constructors.get(&name).copied());
         let mut args = vec![Access::default(); fields.map_or(given.len(), <[StructField]>::len)];
         let bindings = fields.map(|fields| crate::arguments::bind(&name, fields, given));
         let mut seen = BTreeSet::new();
@@ -2173,9 +2201,7 @@ impl<'a> Pass<'a> {
                 if !seen.contains(&i)
                     && let Some(default) = &field.default
                 {
-                    let scopes = std::mem::replace(&mut self.state.scopes, vec![HashMap::new()]);
-                    args[i] = self.expr(default);
-                    self.state.scopes = scopes;
+                    args[i] = self.default_value(default);
                 }
             }
         }
@@ -2195,7 +2221,7 @@ impl<'a> Pass<'a> {
                 }
             }
         }
-        if self.constructors.contains_key(&name) {
+        if self.declarations.constructors.contains_key(&name) {
             let result = self.allocate(Root::Fresh(expr_id(expr), 0));
             for (i, (field, value)) in fields.unwrap().iter().zip(args).enumerate() {
                 // A field declared with a scalar type cannot hold a reference,
@@ -2283,6 +2309,7 @@ impl<'a> Pass<'a> {
         args: &[Access],
     ) -> Access {
         let asynchronous = self
+            .declarations
             .functions
             .get(name)
             .is_some_and(|function| function.asynchronous);

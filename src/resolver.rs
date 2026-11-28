@@ -53,6 +53,8 @@ pub struct Resolver {
     pub sources: BTreeMap<ModuleKey, Source>,
     pub aliases: BTreeMap<(usize, String), usize>,
     symbols: BTreeMap<(ModuleKey, String), Symbol>,
+    // Every `symbols` value's bound name, looked up for each resolved name.
+    bound_names: BTreeSet<String>,
     loaded: BTreeMap<ModuleKey, Program>,
     pending: VecDeque<ModuleKey>,
     output: Vec<Item>,
@@ -166,6 +168,7 @@ impl Resolver {
             sources,
             aliases,
             symbols: BTreeMap::new(),
+            bound_names: BTreeSet::new(),
             loaded: BTreeMap::new(),
             pending: VecDeque::new(),
             output: Vec::new(),
@@ -362,6 +365,7 @@ impl Resolver {
             {
                 self.type_symbols.insert(bound.clone());
             }
+            self.bound_names.insert(bound.clone());
             if self
                 .symbols
                 .insert(
@@ -679,7 +683,7 @@ impl Resolver {
         scopes: &[Scope],
         span: Option<SourceSpan>,
     ) -> String {
-        if self.symbols.values().any(|symbol| symbol.bound == name) {
+        if self.bound_names.contains(name) {
             return name.into();
         }
         let (head, tail) = name.split_once("::").unwrap_or((name, ""));
@@ -1805,6 +1809,21 @@ fn replace_self_type(ty: &mut TypeAnnotation, target: &TypeAnnotation) {
     }
 }
 
+/// Names a dependency path, eliding the middle of a long one: every edge back
+/// into it repeats the path in another diagnostic.
+fn initialization_path<'a>(length: usize, name: impl Fn(usize) -> &'a str) -> String {
+    const SHOWN_AT_EACH_END: usize = 8;
+    let mut names: Vec<_> = (0..length.min(SHOWN_AT_EACH_END)).map(&name).collect();
+    if length > 2 * SHOWN_AT_EACH_END {
+        names.push("...");
+    }
+    let tail = length
+        .saturating_sub(SHOWN_AT_EACH_END)
+        .max(SHOWN_AT_EACH_END);
+    names.extend((tail..length).map(&name));
+    names.join(" -> ")
+}
+
 fn order_globals(
     items: &mut Vec<Item>,
     references: &BTreeMap<String, BTreeSet<String>>,
@@ -1844,49 +1863,42 @@ fn order_globals(
             }
         }
     }
-    fn visit(
-        name: &str,
-        globals: &BTreeMap<String, Item>,
-        deps: &BTreeMap<String, BTreeSet<String>>,
-        done: &mut BTreeSet<String>,
-        active: &mut Vec<String>,
-        order: &mut Vec<String>,
-        errors: &mut Vec<Diagnostic>,
-    ) {
-        if done.contains(name) {
-            return;
+    // The walk keeps its own stack: a long initializer chain is ordinary input
+    // and must not exhaust the compiler's.
+    let mut order = Vec::new();
+    let mut done = BTreeSet::<&str>::new();
+    for root in &declaration_order {
+        if done.contains(root.as_str()) {
+            continue;
         }
-        if active.iter().any(|n| n == name) {
+        let pending = |name: &str| dependencies.get(name).into_iter().flatten();
+        let mut path = vec![(root.as_str(), pending(root))];
+        let mut active = BTreeSet::from([root.as_str()]);
+        while let Some((name, remaining)) = path.last_mut() {
+            let name = *name;
+            let Some(dependency) = remaining.next() else {
+                path.pop();
+                active.remove(name);
+                done.insert(name);
+                order.push(name.to_owned());
+                continue;
+            };
+            if done.contains(dependency.as_str()) {
+                continue;
+            }
+            if active.insert(dependency) {
+                path.push((dependency, pending(dependency)));
+                continue;
+            }
             errors.push(Diagnostic::new(
                 "E1004",
                 format!(
-                    "cyclic global initialization: {} -> {name}",
-                    active.join(" -> ")
+                    "cyclic global initialization: {} -> {dependency}",
+                    initialization_path(path.len(), |index| path[index].0)
                 ),
-                globals.get(name).and_then(item_span),
+                globals.get(dependency).and_then(item_span),
             ));
-            return;
         }
-        active.push(name.into());
-        for dep in deps.get(name).into_iter().flatten() {
-            visit(dep, globals, deps, done, active, order, errors);
-        }
-        active.pop();
-        done.insert(name.into());
-        order.push(name.into());
-    }
-    let mut order = Vec::new();
-    let mut done = BTreeSet::new();
-    for name in &declaration_order {
-        visit(
-            name,
-            &globals,
-            &dependencies,
-            &mut done,
-            &mut Vec::new(),
-            &mut order,
-            errors,
-        );
     }
     let mut output: Vec<_> = order
         .into_iter()

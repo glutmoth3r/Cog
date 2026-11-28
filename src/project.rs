@@ -1047,17 +1047,7 @@ fn finish_source<T>(
             inputs,
         ));
     }
-    let display = |mut text: String| {
-        let mut pairs: Vec<_> = names
-            .iter()
-            .filter(|(bound, _)| bound.starts_with('$'))
-            .collect();
-        pairs.sort_by_key(|(bound, _)| std::cmp::Reverse(bound.len()));
-        for (bound, name) in pairs {
-            text = text.replace(bound, name);
-        }
-        text
-    };
+    let display = |text: String| display_bound_names(text, names);
     let render = |mut diagnostics: Vec<Diagnostic>| {
         for diagnostic in &mut diagnostics {
             diagnostic.message = display(std::mem::take(&mut diagnostic.message));
@@ -1084,6 +1074,34 @@ fn finish_source<T>(
         .and_then(|emitter| finish(emitter).map_err(crate::codegen::CodegenError::new))
         .map_err(|error| render(error.diagnostics))?;
     Ok((output, crate::lint::check_with_names(&program, names)))
+}
+
+/// Replaces generated `$` symbols with source names, preferring the longest
+/// symbol at each position. The cost follows the text, not the number of
+/// symbols, because a large program can report one diagnostic per symbol.
+fn display_bound_names(text: String, names: &BTreeMap<String, String>) -> String {
+    if !text.contains('$') {
+        return text;
+    }
+    let longest = names.keys().map(String::len).max().unwrap_or(0);
+    let mut output = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(start) = rest.find('$') {
+        output.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let bound = (1..=longest.min(rest.len()))
+            .rev()
+            .filter(|end| rest.is_char_boundary(*end))
+            .find_map(|end| names.get(&rest[..end]).map(|name| (end, name)));
+        let (length, name) = match bound {
+            Some((length, name)) => (length, name.as_str()),
+            None => (1, "$"),
+        };
+        output.push_str(name);
+        rest = &rest[length..];
+    }
+    output.push_str(rest);
+    output
 }
 
 pub fn write_lock(update: Option<(PathBuf, String)>) -> Result<(), String> {
