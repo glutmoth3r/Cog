@@ -184,6 +184,35 @@ fn reversed_global_chains_initialize_in_dependency_order() {
 }
 
 #[test]
+fn long_integer_literals_keep_their_exact_signed_values() {
+    // Long enough for the decimal conversion to split the digits several times.
+    let digits = "9182736450".repeat(900);
+    let separated = ["91827364509182736450"; 450].join("_");
+    let output = run(&format!(
+        r#"
+        fn main() {{
+            io::println({digits});
+            io::println(-{separated});
+            io::println({digits} + -{digits});
+            io::println(-9223372036854775808);
+            io::println(-9223372036854775809);
+            io::println(18446744073709551615);
+            io::println(-18446744073709551616);
+            const hex: bigint = -0x1_0000_0000_0000_0000;
+            io::println(hex);
+        }}
+        "#
+    ));
+    assert_eq!(
+        output,
+        format!(
+            "{digits}\n-{digits}\n0\n-9223372036854775808\n-9223372036854775809\n\
+             18446744073709551615\n-18446744073709551616\n-18446744073709551616\n"
+        )
+    );
+}
+
+#[test]
 fn large_bigint_constant_chains_are_computed_at_run_time() {
     let mut body = String::from("const a0: bigint = 99999999999999999999;\n");
     for index in 1..30 {

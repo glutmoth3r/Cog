@@ -3,7 +3,7 @@
 //! resulting syntax is semantically valid; [`crate::hlparser`] handles that phase.
 pub use crate::string_literals::{InterpolationToken, InterpolationTokenPart};
 use logos::Logos;
-use num_bigint::BigInt;
+use num_bigint::{BigInt, BigUint};
 
 #[derive(Debug, Clone)]
 pub struct LexContext {
@@ -131,8 +131,50 @@ fn parse_bigint(lex: &mut logos::Lexer<Token>) -> Result<BigInt, LexError> {
     } else {
         (normalized.as_str(), 10)
     };
-    BigInt::parse_bytes(digits.as_bytes(), radix)
-        .ok_or_else(|| LexError::InvalidInt(raw.to_owned()))
+    // Power-of-two radices convert in linear time; decimal needs help.
+    let value = if radix == 10 {
+        decimal_bigint(digits.as_bytes())
+    } else {
+        BigInt::parse_bytes(digits.as_bytes(), radix)
+    };
+    value.ok_or_else(|| LexError::InvalidInt(raw.to_owned()))
+}
+
+// Pieces up to this size use the library's direct, quadratic conversion.
+const DECIMAL_LEAF_DIGITS: usize = 2048;
+
+/// Converts unsigned decimal digits by halves, so that a long literal costs a few
+/// large multiplications instead of one pass over the number per digit group.
+fn decimal_bigint(digits: &[u8]) -> Option<BigInt> {
+    if !digits.iter().all(u8::is_ascii_digit) || digits.is_empty() {
+        return None;
+    }
+    // `powers[level]` is ten to the `DECIMAL_LEAF_DIGITS << level`.
+    let mut powers = Vec::new();
+    let mut covered = DECIMAL_LEAF_DIGITS;
+    while covered < digits.len() {
+        let next = match powers.last() {
+            None => BigUint::from(10_u8).pow(DECIMAL_LEAF_DIGITS as u32),
+            Some(power) => power * power,
+        };
+        powers.push(next);
+        covered *= 2;
+    }
+    join_decimal_halves(digits, &powers).map(BigInt::from)
+}
+
+fn join_decimal_halves(digits: &[u8], powers: &[BigUint]) -> Option<BigUint> {
+    let Some((power, smaller)) = powers.split_last() else {
+        return BigUint::parse_bytes(digits, 10);
+    };
+    // The low part takes exactly the digits which `power` shifts past.
+    let low_digits = DECIMAL_LEAF_DIGITS << smaller.len();
+    if digits.len() <= low_digits {
+        return join_decimal_halves(digits, smaller);
+    }
+    let (high, low) = digits.split_at(digits.len() - low_digits);
+    let high = join_decimal_halves(high, smaller)?;
+    Some(high * power + join_decimal_halves(low, smaller)?)
 }
 
 fn parse_float(lex: &mut logos::Lexer<Token>) -> Result<f64, LexError> {
@@ -719,6 +761,132 @@ mod tests {
         let tokens = tokenize("0x8000000000000000").unwrap();
         assert_eq!(tokens.len(), 1);
         assert_eq!(tokens[0].token, Token::Int(1u64 << 63));
+    }
+
+    /// The library's direct conversion is the reference for every value.
+    fn reference_integer(digits: &str, radix: u32) -> BigInt {
+        BigInt::parse_bytes(digits.as_bytes(), radix).unwrap()
+    }
+
+    fn pseudo_random_digits(length: usize, state: &mut u64) -> String {
+        (0..length)
+            .map(|_| {
+                *state ^= *state << 13;
+                *state ^= *state >> 7;
+                *state ^= *state << 17;
+                char::from(b'0' + (*state % 10) as u8)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn decimal_conversion_by_halves_matches_direct_conversion() {
+        let leaf = DECIMAL_LEAF_DIGITS;
+        let mut lengths = vec![1, 2, 19, 20, 21, 39, 1000];
+        for boundary in [leaf, 2 * leaf, 3 * leaf, 4 * leaf, 8 * leaf, 16 * leaf] {
+            lengths.extend([boundary - 1, boundary, boundary + 1]);
+        }
+        let mut state = 0x9e37_79b9_7f4a_7c15;
+        lengths.extend((0..24).map(|index| 1 + (index * 1_237 + index * index * 31) % (5 * leaf)));
+        for length in lengths {
+            let zeros = "0".repeat(length - 1);
+            for digits in [
+                pseudo_random_digits(length, &mut state),
+                "0".repeat(length),
+                "9".repeat(length),
+                format!("1{zeros}"),
+                format!("{zeros}7"),
+                // A value whose low half is zero apart from leading digits.
+                format!(
+                    "{}{}",
+                    "0".repeat(length / 2),
+                    "5".repeat(length - length / 2)
+                ),
+                format!(
+                    "{}{}",
+                    "5".repeat(length / 2),
+                    "0".repeat(length - length / 2)
+                ),
+            ] {
+                assert!(
+                    decimal_bigint(digits.as_bytes()) == Some(reference_integer(&digits, 10)),
+                    "{length} digits starting {}",
+                    &digits[..digits.len().min(40)]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn decimal_conversion_accepts_only_unsigned_digits() {
+        for text in ["", "-1", "+1", "1_000", "0x10", "12a", " 1", "1.0"] {
+            assert_eq!(decimal_bigint(text.as_bytes()), None, "{text:?}");
+        }
+        let mut long = "1".repeat(3 * DECIMAL_LEAF_DIGITS);
+        long.insert(DECIMAL_LEAF_DIGITS + 7, '_');
+        assert_eq!(decimal_bigint(long.as_bytes()), None);
+    }
+
+    #[test]
+    fn large_integer_tokens_keep_their_value_across_separators_and_radices() {
+        let token = |source: &str| {
+            let mut tokens = tokenize(source).unwrap_or_else(|error| panic!("{error:?}"));
+            assert_eq!(tokens.len(), 1, "{source:.60}");
+            assert_eq!(tokens[0].span, 0..source.len());
+            tokens.remove(0).token
+        };
+        // Twenty digits and more, or seventeen hexadecimal ones, are BigInt tokens
+        // even when the value fits `u64`; typing them is the checker's task.
+        assert_eq!(
+            token("9999999999999999999"),
+            Token::Int(9_999_999_999_999_999_999)
+        );
+        assert_eq!(token("0xFFFF_FFFF_FFFF_FFFF"), Token::Int(u64::MAX));
+        for source in [
+            "10000000000000000000",
+            "18446744073709551615",
+            "18446744073709551616",
+            "18_446_744_073_709_551_616",
+            "0000000000000000000000000",
+            "0000000000000000000000042",
+            "340282366920938463463374607431768211456",
+            "0x10000000000000000",
+            "0X1_0000_0000_0000_0000",
+            "0x000000000000000000000ff",
+            "0xDeadBeef_00000000_cafeBabe",
+        ] {
+            let plain = source.replace('_', "");
+            let expected = match plain.get(..2) {
+                Some("0x" | "0X") => reference_integer(&plain[2..], 16),
+                _ => reference_integer(&plain, 10),
+            };
+            assert_eq!(token(source), Token::BigInt(expected), "{source}");
+        }
+        let mut state = 7;
+        let length = 2 * DECIMAL_LEAF_DIGITS + 3;
+        let digits = pseudo_random_digits(length, &mut state);
+        // Separators stand next to both split positions and unevenly elsewhere.
+        // Unoptimized lexers recurse per group, so keep their number modest.
+        let splits = [
+            length - 2 * DECIMAL_LEAF_DIGITS,
+            length - DECIMAL_LEAF_DIGITS,
+        ];
+        let mut separated = String::new();
+        for (index, digit) in digits.chars().enumerate() {
+            let near_split = splits.iter().any(|split| index.abs_diff(*split) <= 2);
+            if index > 0 && (near_split || index % 41 == 0) {
+                separated.push('_');
+            }
+            separated.push(digit);
+        }
+        assert_eq!(
+            token(&separated),
+            Token::BigInt(reference_integer(&digits, 10))
+        );
+        assert_eq!(
+            token(&format!("0x{digits}")),
+            Token::BigInt(reference_integer(&digits, 16))
+        );
     }
 
     #[test]
