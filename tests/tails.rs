@@ -228,7 +228,7 @@ fn normal_result_types_are_not_erased_by_poison_or_nullable_values() {
     for body in [
         "fn value() -> nil { return 1 / 0; } fn main() {}",
         "fn value() -> int { return; } fn main() {}",
-        "fn value() -> int { const n: int? = 7; n } fn main() {}",
+        "fn value(m: int?) -> int { const n: int? = m; n } fn main() {}",
         "fn value() -> int { if true { 7; } else { 8; } } fn main() {}",
         "fn value() -> int { when 7 is int { 8 } } fn main() {}",
     ] {

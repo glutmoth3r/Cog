@@ -1210,7 +1210,9 @@ fn dynamic_array_alias_mutation_is_rejected_without_mutation() {
 fn nested_array_type_depth_limit_is_a_catchable_runtime_error() {
     let program = compile(
         r#"
-        var value = nil;
+        // An unannotated result keeps the global dynamic.
+        fn empty() { nil }
+        var value = empty();
         fn main() {
             var index = 0;
             try {

@@ -1200,7 +1200,8 @@ fn kind(value) -> str {
     }
 }
 fn pick(value) -> str {
-    when value is Node if value.value > 1 { return "large node"; } else { return "no"; };
+    // A guard Error would continue after a `when` statement, so this is the result.
+    when value is Node if value.value > 1 { return "large node"; } else { return "no"; }
 }
 fn main() -> nil {
     var first = Config();

@@ -2294,6 +2294,7 @@ fn eval_other_expr(
                 value,
                 arms,
                 *exhaustive,
+                false,
                 values,
                 context,
                 depth + 1,
@@ -2306,7 +2307,7 @@ fn eval_other_expr(
         }
         Expr::Block(block) | Expr::Capture(block) => {
             let mut values = context.budget.clone_values(values)?;
-            match eval_comptime_block(block, &mut values, context, depth + 1, call_depth)? {
+            match eval_comptime_block(block, false, &mut values, context, depth + 1, call_depth)? {
                 BlockExit::Return(value) | BlockExit::Tail(value) => Ok(value),
                 BlockExit::Propagate(error) => Ok(ComptimeValue::Propagate(error)),
                 BlockExit::Continue => Ok(ComptimeValue::Nil),
@@ -2322,6 +2323,7 @@ fn eval_other_expr(
                 body,
                 catch_name,
                 catch_block,
+                false,
                 &mut values,
                 context,
                 depth + 1,
@@ -2565,7 +2567,14 @@ fn eval_comptime_function(
             .budget
             .insert_value(&mut values, &parameter.name, Some(value))?;
     }
-    match eval_comptime_block(&function.body, &mut values, context, depth + 1, call_depth)? {
+    match eval_comptime_block(
+        &function.body,
+        false,
+        &mut values,
+        context,
+        depth + 1,
+        call_depth,
+    )? {
         BlockExit::Return(value) | BlockExit::Tail(value) => {
             if let (ComptimeValue::Sequence { .. }, Some(ty)) = (&value, &function.result_type) {
                 let ty = context.annotation(ty, None)?;
@@ -3337,8 +3346,11 @@ fn substitute_program_types(program: &mut Program, aliases: &HashMap<String, Typ
     }
 }
 
+/// `statement` marks a block that is emitted as a statement at run time, whose
+/// tail leaves the function with the Error that its branches cannot take.
 fn eval_comptime_block(
     block: &Block,
+    statement: bool,
     outer: &mut Values,
     context: &mut EvalContext<'_>,
     depth: usize,
@@ -3405,6 +3417,7 @@ fn eval_comptime_block(
                     body,
                     catch_name,
                     catch_block,
+                    true,
                     &mut values,
                     context,
                     depth + 1,
@@ -3440,6 +3453,7 @@ fn eval_comptime_block(
                 if let Some(selected) = selected {
                     match eval_comptime_block(
                         selected,
+                        true,
                         &mut values,
                         context,
                         depth + 1,
@@ -3460,6 +3474,25 @@ fn eval_comptime_block(
         }
     }
     if let Some(tail) = &block.tail {
+        if statement
+            && matches!(
+                tail.node(),
+                Expr::If { .. }
+                    | Expr::Block(_)
+                    | Expr::Try { .. }
+                    | Expr::Match {
+                        exhaustive: true,
+                        ..
+                    }
+            )
+        {
+            let exit = eval_comptime_statement_expr(tail, &values, context, depth + 1, call_depth)?;
+            return Ok(match exit {
+                Some(ComptimeValue::Propagate(error)) => BlockExit::Propagate(error),
+                Some(value) => BlockExit::Return(value),
+                None => BlockExit::Continue,
+            });
+        }
         let value = eval_expr(tail, &values, context, depth + 1, call_depth)?;
         return match value {
             ComptimeValue::Propagate(error) => Ok(BlockExit::Propagate(error)),
@@ -3469,17 +3502,26 @@ fn eval_comptime_block(
     Ok(BlockExit::Continue)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_comptime_try(
     body: &Block,
     catch_name: &str,
     catch_block: &Block,
+    statement: bool,
     values: &mut Values,
     context: &mut EvalContext<'_>,
     depth: usize,
     call_depth: usize,
 ) -> Result<BlockExit, String> {
     let mut body_values = context.budget.clone_values(values)?;
-    let body_exit = eval_comptime_block(body, &mut body_values, context, depth + 1, call_depth)?;
+    let body_exit = eval_comptime_block(
+        body,
+        false,
+        &mut body_values,
+        context,
+        depth + 1,
+        call_depth,
+    )?;
     let error = match &body_exit {
         BlockExit::Return(ComptimeValue::Error(error))
         | BlockExit::Tail(ComptimeValue::Error(error)) => Some(context.budget.clone_error(error)?),
@@ -3499,6 +3541,7 @@ fn eval_comptime_try(
     )?;
     eval_comptime_block(
         catch_block,
+        statement,
         &mut catch_values,
         context,
         depth + 1,
@@ -3523,6 +3566,9 @@ fn eval_comptime_statement_expr(
             let selected = match condition {
                 ComptimeValue::Bool(true) => Some(then_branch.as_ref()),
                 ComptimeValue::Bool(false) => else_branch.as_deref(),
+                value @ (ComptimeValue::Error(_) | ComptimeValue::Propagate(_)) => {
+                    return Ok(Some(value));
+                }
                 _ => return Err("comptime if condition must be bool".into()),
             };
             selected.map_or(Ok(None), |selected| {
@@ -3531,7 +3577,15 @@ fn eval_comptime_statement_expr(
         }
         Expr::Block(block) | Expr::Capture(block) => {
             let mut values = context.budget.clone_values(values)?;
-            match eval_comptime_block(block, &mut values, context, depth + 1, call_depth)? {
+            let statement = matches!(expr.node(), Expr::Block(_));
+            match eval_comptime_block(
+                block,
+                statement,
+                &mut values,
+                context,
+                depth + 1,
+                call_depth,
+            )? {
                 BlockExit::Return(value) => Ok(Some(value)),
                 BlockExit::Propagate(error) => Ok(Some(ComptimeValue::Propagate(error))),
                 BlockExit::Tail(_) | BlockExit::Continue => Ok(None),
@@ -3545,6 +3599,7 @@ fn eval_comptime_statement_expr(
             match eval_match(
                 value,
                 arms,
+                *exhaustive,
                 *exhaustive,
                 values,
                 context,
@@ -3566,6 +3621,7 @@ fn eval_comptime_statement_expr(
                 body,
                 catch_name,
                 catch_block,
+                true,
                 &mut values,
                 context,
                 depth + 1,
@@ -3803,10 +3859,12 @@ fn preflight_bigint_binary(
     budget.allocate(bigint_storage_cost_from_bits(result_bits))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_match(
     scrutinee: &Expr,
     arms: &[MatchArm],
     exhaustive: bool,
+    statement: bool,
     values: &Values,
     context: &mut EvalContext<'_>,
     depth: usize,
@@ -3834,9 +3892,17 @@ fn eval_match(
                 _ => return Err("comptime match guard must be bool".into()),
             }
         }
-        return eval_comptime_block(&arm.body, &mut scope, context, depth, call_depth);
+        return eval_comptime_block(&arm.body, statement, &mut scope, context, depth, call_depth);
     }
-    Ok(BlockExit::Continue)
+    // As at run time, an Error that no arm matched behaves like an Error
+    // condition of an `if`: it is the value of an expression and leaves the
+    // function from a statement.
+    match value {
+        ComptimeValue::Error(error) if exhaustive => {
+            Ok(BlockExit::Return(ComptimeValue::Error(error)))
+        }
+        _ => Ok(BlockExit::Continue),
+    }
 }
 
 fn validate_enum_coverage(

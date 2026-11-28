@@ -89,6 +89,14 @@ observed when used by an ordinary operation. Strict binary operators still evalu
 both operands before returning their first Error. Use `!!` for explicit propagation
 when a value is otherwise stored, returned, or discarded without observation.
 
+An exhaustive `match` treats an Error that none of its arms matches like such a
+condition. A `match` statement runs no arm, and the surrounding lexical handler
+receives the Error; without one it returns from the function after cleanup. A `match`
+used as a value is that Error, as is an `if` used as a value whose condition is an
+Error. A `when` that does not match an Error runs its `else` branch, or nothing. An
+Error in a pattern guard leaves a `match` or `when` without running an arm, and the
+`match` or `when` is that Error.
+
 A normal aggregate may contain an Error component: `[1 / 0, 7]` outside try is a
 normal array. Reading/using the first component observes Error; the whole array
 does not become recursively poisoned. Writing an Error into an array element,

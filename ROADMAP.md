@@ -34,6 +34,9 @@ remaining release acceptance gates, and the next language goals. See the [langua
 - Structs, enums, typed arrays/tuples, generic functions and structs, trait
   bounds, generic receiver methods, nullable/Error flow analysis, and compile-
   time functions with error handling.
+- An exhaustive `match` preserves an unmatched Error as its value, or returns it
+  or enters the enclosing `catch` when emitted as a statement, consistently with
+  `if`. Normally completing statement arms can establish non-nil proofs.
 - Synchronous source closures with explicit value and cell captures, including
   reference-valued and nested captures, first-class function values, and positional
   indirect calls. Captured closure bodies can enter JIT OSR. Eligible synchronous
@@ -191,12 +194,15 @@ thread-safe scheduler wakeups. Detach and async closures remain future work.
    cancellation. Buffered TCP framing helpers and detached tasks need separate memory,
    ownership, cancellation, and shutdown contracts.
 5. The checker tracks [nullability](docs/LANGUAGE.md#nullable-types) for every
-   type and narrows bindings after nil checks. Unannotated global `var` bindings stay
-   dynamic and unchecked; inferring their types needs write constraints from the
-   whole program. Other open follow-ups include narrowing on assignment, a non-nil
-   assertion form, narrowing of fields, array literals assigned to existing
-   nullable-element variables, and `?` inside explicit generic arguments of
-   expressions. Struct `==` and `!=` call an explicit
+   type and narrows bindings after nil checks and non-nil writes. `if const` binds
+   a checked field or element, and `?? crash(...)` asserts a value. Unannotated
+   global `var` bindings take their initializer type unless a dynamic value is
+   written anywhere in the program. Open follow-ups include narrowing of fields,
+   loop proofs that hold across non-nil writes, narrowing of destructured
+   bindings, array literals assigned to existing nullable-element variables, and
+   `?` inside explicit generic arguments of expressions. A `match` guard Error
+   still continues after a statement `match`; decide whether it should leave
+   like an `if` condition. Struct `==` and `!=` call an explicit
    `eq::Eq[Self]` implementation, and `cog check` rejects structs without one.
    Compile-time evaluation still compares structs without that implementation
    (equal records compare as `false`). Decide whether a built-in struct

@@ -6,12 +6,13 @@
 //! instance caps bound compiler cost; the final check result is passed on to
 //! codegen. The uses a template makes of its trait bounds are carried to each
 //! instance, so the instance calls the implementation that proved the bound.
+use crate::analysis::writes::Writes;
 use crate::analysis::{self, BoundCall, BoundCalls, CheckResult, Specialization};
 use crate::ast::{
     Block, Expr, ForClause, FunctionDecl, Item, Program, Stmt, StringPart, TypeAnnotation, TypeKind,
 };
 use crate::diagnostic::Diagnostic;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 const MAX_SPECIALIZATIONS: usize = 256;
 // Specialization discovery rechecks the expanded program once per round. Bound
@@ -64,14 +65,50 @@ fn expand_with_analysis_limit_and_names(
     let mut program = source.clone();
     let mut generated = HashSet::new();
     let mut bound_calls = BoundCalls::default();
-    for round in 0..MAX_SPECIALIZATIONS {
+    // The globals that were dynamic when the current instances were named.
+    let mut dynamic_globals = None::<BTreeSet<String>>;
+    let mut seed = BTreeSet::new();
+    // An instance that is not materialized yet may widen a global that an
+    // error depends on.
+    let instances_may_widen_globals = templates_write_globals(source);
+    let mut round = 0;
+    loop {
         // Intermediate rounds only discover specializations. The mutability pass
         // runs once on the final program, whose call sites all resolve to
         // generated instances, or on a round that ends with an error, where its
         // diagnostics take precedence as they did when every round ran it.
-        let mut checked =
-            analysis::check_deferring_effects(&program, function_modules, names, &bound_calls);
-        if !checked.diagnostics.is_empty() {
+        let mut checked = analysis::check_deferring_effects(
+            &program,
+            function_modules,
+            names,
+            &bound_calls,
+            seed.clone(),
+            &mut || {
+                analysis_cost =
+                    check_analysis_cost(analysis_cost, allocation_cost, analysis_limit)?;
+                Ok(())
+            },
+        );
+        // An instance may write a dynamic value into a global that earlier
+        // rounds typed. Instances are named in the order the check requests
+        // them, so expansion starts over with the wider type.
+        match &dynamic_globals {
+            Some(known) if !checked.dynamic_globals.is_subset(known) => {
+                seed.extend(known.iter().cloned());
+                seed.append(&mut checked.dynamic_globals);
+                program = source.clone();
+                generated.clear();
+                bound_calls = BoundCalls::default();
+                dynamic_globals = None;
+                round = 0;
+                allocation_cost = crate::ast_budget::program(source).map_err(budget_error)?;
+                analysis_cost =
+                    check_analysis_cost(analysis_cost, allocation_cost, analysis_limit)?;
+                continue;
+            }
+            _ => dynamic_globals = Some(checked.dynamic_globals.clone()),
+        }
+        if !checked.diagnostics.is_empty() && !instances_may_widen_globals {
             analysis::check_deferred_effects(&program, &mut checked);
             return Err(checked.diagnostics);
         }
@@ -82,13 +119,7 @@ fn expand_with_analysis_limit_and_names(
                         return Ok(additions);
                     }
                     if round + 1 == MAX_SPECIALIZATIONS {
-                        return Err(vec![Diagnostic::new(
-                            "E4003",
-                            format!(
-                                "generic specialization limit ({MAX_SPECIALIZATIONS}) exceeded"
-                            ),
-                            None,
-                        )]);
+                        return Err(instance_limit_error());
                     }
                     analysis_cost =
                         check_analysis_cost(analysis_cost, allocation_cost, analysis_limit)?;
@@ -131,8 +162,91 @@ fn expand_with_analysis_limit_and_names(
                 );
             }
         }
+        round += 1;
     }
-    unreachable!("the last specialization round returns")
+}
+
+/// Whether a generic template assigns an unannotated global `var`.
+fn templates_write_globals(program: &Program) -> bool {
+    let globals: Vec<&str> = program
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::GlobalVar { name, ty: None, .. } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    if globals.is_empty() {
+        return false;
+    }
+    let mut writes = Writes::default();
+    let mut template = |function: &FunctionDecl| {
+        writes.block(&function.body);
+        for default in function.params.iter().filter_map(|p| p.default.as_ref()) {
+            writes.expr(default);
+        }
+    };
+    for item in &program.items {
+        match item {
+            Item::Function(function) if !function.type_params.is_empty() => template(function),
+            Item::Extend(extension) => {
+                for method in &extension.methods {
+                    if !extension.type_params.is_empty() || !method.function.type_params.is_empty()
+                    {
+                        template(&method.function);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for item in &program.items {
+        if let Item::StructDecl {
+            type_params,
+            fields,
+            ..
+        } = item
+            && !type_params.is_empty()
+        {
+            for default in fields.iter().filter_map(|field| field.default.as_ref()) {
+                writes.expr(default);
+            }
+        }
+    }
+    // A name assigned without its module path refers to the same global.
+    writes.assigned.iter().any(|written| {
+        globals.iter().any(|global| {
+            global
+                .strip_suffix(written.as_str())
+                .is_some_and(|module| module.is_empty() || module.ends_with("::"))
+        })
+    })
+}
+
+/// Charges repeated checks of an unexpanded program against the analysis budget
+/// of its specialization.
+pub(crate) fn repeated_check_budget(
+    program: &Program,
+) -> impl FnMut() -> Result<(), Vec<Diagnostic>> + '_ {
+    let mut checks = 1_usize;
+    move || {
+        let cost = crate::ast_budget::program(program).map_err(budget_error)?;
+        checks += 1;
+        check_analysis_cost(
+            0,
+            cost.saturating_mul(checks),
+            MAX_SPECIALIZATION_ANALYSIS_COST,
+        )?;
+        Ok(())
+    }
+}
+
+fn instance_limit_error() -> Vec<Diagnostic> {
+    vec![Diagnostic::new(
+        "E4003",
+        format!("generic specialization limit ({MAX_SPECIALIZATIONS}) exceeded"),
+        None,
+    )]
 }
 
 /// Builds the instances requested by one checked round that have not been
@@ -173,11 +287,7 @@ fn specialization_additions(
         )?;
         additions.push(instance);
         if generated.len() > MAX_SPECIALIZATIONS {
-            return Err(vec![Diagnostic::new(
-                "E4003",
-                format!("generic specialization limit ({MAX_SPECIALIZATIONS}) exceeded"),
-                None,
-            )]);
+            return Err(instance_limit_error());
         }
     }
     for specialization in &checked.struct_specializations {
@@ -229,11 +339,7 @@ fn specialization_additions(
         )?;
         additions.push(instance);
         if generated.len() > MAX_SPECIALIZATIONS {
-            return Err(vec![Diagnostic::new(
-                "E4003",
-                format!("generic specialization limit ({MAX_SPECIALIZATIONS}) exceeded"),
-                None,
-            )]);
+            return Err(instance_limit_error());
         }
     }
     Ok(additions)
@@ -666,6 +772,38 @@ mod tests {
             "{}",
             errors[0].message
         );
+    }
+
+    #[test]
+    fn passes_that_widen_global_types_are_charged_to_the_analysis_budget() {
+        // Written against the check order, each global widens in its own pass.
+        let parsed = crate::frontend::parse(
+            "global-budget.cog",
+            "var a = 0; var b = 0; var c = 0;\
+             fn last() { c = b; } fn middle() { b = a; } fn first(v) { a = v; }\
+             fn main() {}",
+        );
+        assert!(parsed.diagnostics.is_empty());
+        let source_cost = ast_budget::program(&parsed.program).unwrap();
+
+        let errors =
+            match expand_with_analysis_limit(&parsed.program, &HashMap::new(), 3 * source_cost) {
+                Err(errors) => errors,
+                Ok(_) => panic!("the repeated checks escaped the analysis budget"),
+            };
+        assert!(
+            errors[0]
+                .message
+                .contains("specialization analysis budget exceeded"),
+            "{}",
+            errors[0].message
+        );
+        let Ok((_, checked)) =
+            expand_with_analysis_limit(&parsed.program, &HashMap::new(), 4 * source_cost)
+        else {
+            panic!("four checks fit a budget of four");
+        };
+        assert_eq!(checked.dynamic_globals.len(), 3);
     }
 
     #[test]

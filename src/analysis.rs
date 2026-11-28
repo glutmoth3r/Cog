@@ -5,7 +5,7 @@
 use crate::ast::*;
 use crate::builtins::Builtin;
 use crate::diagnostic::{Diagnostic, DiagnosticSuggestion, SourceSpan};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 mod dispatch;
 pub(crate) mod writes;
@@ -1168,6 +1168,33 @@ impl Type {
         *self == Self::Nil || self.is_nullable()
     }
 
+    /// Whether a value of this type is certainly not nil. Types that are only
+    /// known at run time, or stand for a type parameter, are not.
+    fn is_never_nil(&self) -> bool {
+        match self {
+            Self::Primitive(base, nilable) => !nilable && *base != VarType::Nil,
+            Self::Array(_)
+            | Self::EmptyArray
+            | Self::Tuple(_)
+            | Self::Function(..)
+            | Self::Task(_)
+            | Self::Struct(..)
+            | Self::Enum(..)
+            | Self::Record
+            | Self::Bytes
+            | Self::StrBuf
+            | Self::Handle => true,
+            Self::Nil
+            | Self::Nullable(_)
+            | Self::Named(_)
+            | Self::Generic(_)
+            | Self::Dynamic
+            | Self::Never
+            | Self::ErrorValue
+            | Self::Poison => false,
+        }
+    }
+
     /// The type of a value of this type that is known not to be nil.
     fn non_nil(&self) -> Self {
         match self {
@@ -1552,6 +1579,11 @@ struct Checker<'a> {
     value_hint: Option<(usize, Type)>,
     /// Branching expressions whose value is never used.
     discarded: HashSet<usize>,
+    /// Expressions emitted as statements. An Error that leaves one of them
+    /// without a branch to run also leaves its function or enters a `catch`.
+    statements: HashSet<usize>,
+    /// Enclosing `try` bodies and `defer` blocks, which take over such Errors.
+    handlers: usize,
     literal_types: HashMap<usize, TypeAnnotation>,
     in_cleanup: bool,
     in_function: bool,
@@ -1560,6 +1592,12 @@ struct Checker<'a> {
     in_comptime_initializer: bool,
     result_type: Option<TypeAnnotation>,
     dynamic_bindings: std::collections::HashSet<usize>,
+    /// Unannotated global `var` bindings that receive a dynamic value
+    /// somewhere in the program, which makes them dynamic everywhere.
+    dynamic_globals: BTreeSet<String>,
+    /// Writes to unannotated global `var` bindings made before the initializer
+    /// that gives their type has been checked.
+    pending_globals: HashMap<String, Vec<(Type, Option<SourceSpan>)>>,
     unresolved_empty_arrays: HashMap<usize, (String, SourceSpan)>,
     next_binding: usize,
     diagnostics: Vec<Diagnostic>,
@@ -1631,6 +1669,11 @@ pub(crate) struct CheckResult {
     /// Access facts kept by [`check_deferring_effects`] for a later
     /// [`check_deferred_effects`] call.
     deferred_effects: Option<crate::mutability::Facts>,
+    /// Unannotated global `var` bindings that the check made dynamic.
+    pub dynamic_globals: BTreeSet<String>,
+    /// Whether the check found more dynamic globals than it was given, so that
+    /// its other results are outdated.
+    globals_widened: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1680,6 +1723,8 @@ pub(crate) fn check_with_methods_and_names(
         names,
         Effects::Check,
         &BoundCalls::default(),
+        BTreeSet::new(),
+        &mut crate::generics::repeated_check_budget(program),
     )
 }
 
@@ -1693,6 +1738,8 @@ pub(crate) fn check_deferring_effects(
     function_modules: &HashMap<String, String>,
     names: &BTreeMap<String, String>,
     bound_calls: &BoundCalls,
+    dynamic_globals: BTreeSet<String>,
+    repeat: &mut RepeatCheck<'_>,
 ) -> CheckResult {
     check_program(
         program,
@@ -1700,6 +1747,8 @@ pub(crate) fn check_deferring_effects(
         names,
         Effects::Defer,
         bound_calls,
+        dynamic_globals,
+        repeat,
     )
 }
 
@@ -1727,15 +1776,56 @@ pub(crate) fn resolve_methods_and_names(
         names,
         Effects::Skip,
         &BoundCalls::default(),
+        BTreeSet::new(),
+        &mut crate::generics::repeated_check_budget(program),
     )
 }
 
+/// Charges one more check of the whole program, or reports that its budget is
+/// exhausted.
+pub(crate) type RepeatCheck<'r> = dyn FnMut() -> Result<(), Vec<Diagnostic>> + 'r;
+
+/// An unannotated global `var` takes the type of its initializer, and becomes
+/// dynamic when any code writes a dynamic value into it. Writes are found while
+/// checking, so a check that finds a new one is repeated with the wider type
+/// until none is left. `dynamic_globals` names the globals already known to be
+/// dynamic.
 fn check_program<'a>(
     program: &'a Program,
     function_modules: &HashMap<String, String>,
     names: &BTreeMap<String, String>,
     effects: Effects,
     bound_calls: &'a BoundCalls,
+    mut dynamic_globals: BTreeSet<String>,
+    repeat: &mut RepeatCheck<'_>,
+) -> CheckResult {
+    loop {
+        let mut result = check_pass(
+            program,
+            function_modules,
+            names,
+            effects,
+            bound_calls,
+            &dynamic_globals,
+        );
+        if !result.globals_widened {
+            return result;
+        }
+        if let Err(exhausted) = repeat() {
+            result.diagnostics = exhausted;
+            return result;
+        }
+        dynamic_globals = result.dynamic_globals;
+    }
+}
+
+fn check_pass<'a>(
+    program: &'a Program,
+    function_modules: &HashMap<String, String>,
+    names: &BTreeMap<String, String>,
+    effects: Effects,
+    bound_calls: &'a BoundCalls,
+    dynamic_globals: &BTreeSet<String>,
 ) -> CheckResult {
     let mut c = Checker {
         functions: HashMap::new(),
@@ -1760,6 +1850,8 @@ fn check_program<'a>(
         result_hint: None,
         value_hint: None,
         discarded: HashSet::new(),
+        statements: HashSet::new(),
+        handlers: 0,
         literal_types: HashMap::new(),
         in_cleanup: false,
         in_function: false,
@@ -1768,6 +1860,8 @@ fn check_program<'a>(
         in_comptime_initializer: false,
         result_type: None,
         dynamic_bindings: Default::default(),
+        dynamic_globals: dynamic_globals.clone(),
+        pending_globals: HashMap::new(),
         unresolved_empty_arrays: HashMap::new(),
         next_binding: 1,
         diagnostics: Vec::new(),
@@ -1883,6 +1977,9 @@ fn check_program<'a>(
         | Item::GlobalVar { name, ty, .. }
         | Item::Comptime { name, ty, .. } = item
         {
+            if matches!(item, Item::GlobalVar { ty: None, .. }) {
+                c.pending_globals.insert(name.clone(), Vec::new());
+            }
             let ty = ty.as_ref().map_or(Type::Dynamic, |t| c.annotation_type(t));
             let id = c.next_binding;
             c.next_binding += 1;
@@ -2066,11 +2163,41 @@ fn check_program<'a>(
             let valid = ty.clone().is_none_or(|expected| {
                 c.assignable(expected, actual.clone(), value.span(), &format!("`{name}`"))
             });
+            let earlier = c.pending_globals.remove(name).unwrap_or_default();
+            if earlier.iter().any(|(actual, _)| *actual == Type::Dynamic) {
+                c.dynamic_globals.insert(name.clone());
+            }
+            let demoted = c.dynamic_globals.contains(name);
             let binding = c.globals.get_mut(name).expect("predeclared global");
             if !valid || actual == Type::Poison {
                 binding.ty = Type::Poison;
-            } else if !binding.mutable && ty.is_none() {
-                binding.ty = actual;
+            } else if ty.is_none() {
+                if !binding.mutable {
+                    binding.ty = actual;
+                } else if !contains_unresolved_empty_array(&actual) {
+                    // As for a local `var`, an Error initializer leaves the
+                    // type open.
+                    let initial = match actual {
+                        Type::ErrorValue | Type::Never => Type::Dynamic,
+                        actual => actual,
+                    };
+                    binding.ty = if demoted {
+                        Type::Dynamic
+                    } else {
+                        initial.clone()
+                    };
+                    binding.inferred = Some((binding.id, initial.clone()));
+                    for (actual, span) in earlier {
+                        if initial != Type::Dynamic && actual != Type::Dynamic {
+                            c.assignable_type(
+                                initial.clone(),
+                                actual,
+                                span.as_ref(),
+                                &format!("`{name}`"),
+                            );
+                        }
+                    }
+                }
             }
         }
     }
@@ -2097,7 +2224,8 @@ fn check_program<'a>(
             _ => {}
         }
     }
-    if effects == Effects::Check {
+    let globals_widened = c.dynamic_globals.len() > dynamic_globals.len();
+    if effects == Effects::Check && !globals_widened {
         c.diagnostics
             .extend(crate::mutability::check(program, &c.access_facts));
     }
@@ -2118,6 +2246,8 @@ fn check_program<'a>(
         bigint_range_expressions: c.bigint_range_expressions,
         literal_types: c.literal_types,
         deferred_effects,
+        dynamic_globals: c.dynamic_globals,
+        globals_widened,
     }
 }
 
@@ -2349,6 +2479,9 @@ impl<'a> Checker<'a> {
             .specializations
             .remove(&crate::mutability::expr_id(&call));
         self.scopes.pop();
+
+        // The protocol methods are user code, which may rebind anything a call can.
+        self.invalidate_call_flow_facts();
 
         resolved
             .filter(|_| result != Type::Poison)
@@ -4288,9 +4421,11 @@ impl<'a> Checker<'a> {
                         self.collect_binding_types(pattern, Type::Poison, span, bindings);
                     }
                 }
-                Type::ErrorValue | Type::Never => {
+                // Destructuring an Error continues with Errors in the names,
+                // so the code that reads them stays reachable.
+                ty @ (Type::ErrorValue | Type::Never) => {
                     for pattern in patterns {
-                        self.collect_binding_types(pattern, Type::Never, span, bindings);
+                        self.collect_binding_types(pattern, ty.clone(), span, bindings);
                     }
                 }
                 actual => {
@@ -4315,6 +4450,44 @@ impl<'a> Checker<'a> {
             .iter()
             .rev()
             .find_map(|s| s.bindings.get(name).cloned())
+    }
+
+    /// The facts of the path on which a condition outside an `if` or `while`
+    /// statement is an Error, so that nothing it guards runs. `merged` holds the
+    /// facts after the condition. A comparison with `nil` is an Error only for
+    /// an Error operand, which is not `nil`.
+    fn condition_error_flow(
+        cond: &Expr,
+        merged: FlowFacts,
+        true_flow: &FlowFacts,
+        false_flow: &FlowFacts,
+    ) -> FlowFacts {
+        match cond.node() {
+            Expr::Binary(op @ (BinOp::Eq | BinOp::NotEq), left, right)
+                if matches!(left.node(), Expr::Nil) || matches!(right.node(), Expr::Nil) =>
+            {
+                if *op == BinOp::NotEq {
+                    true_flow.clone()
+                } else {
+                    false_flow.clone()
+                }
+            }
+            _ => merged,
+        }
+    }
+
+    /// Whether an already checked name refers to a global `var`.
+    fn is_mutable_global(&mut self, name: &str) -> bool {
+        if self.local(name).is_some() {
+            return false;
+        }
+        // Checking the reference reported an unresolved name.
+        let diagnostics = self.diagnostics.len();
+        let resolved = self.resolve(name, None);
+        self.diagnostics.truncate(diagnostics);
+        resolved
+            .and_then(|name| self.globals.get(&name))
+            .is_some_and(|binding| binding.mutable)
     }
 
     fn effective_type(&self, binding: &Binding) -> Type {
@@ -4414,11 +4587,8 @@ impl<'a> Checker<'a> {
                 self.flow_facts.normal_types.insert(binding.id, refined);
             }
         } else if name == "nil" {
+            // Any other failed test proves nothing: an Error fails it too.
             self.narrow_non_nil(value);
-        } else if name != "Error" {
-            // A failed Error test proves only that Error is absent. It does not
-            // remove nil or otherwise change the declared normal type.
-            self.flow_facts.error_excluded.insert(binding.id);
         }
     }
 
@@ -4439,6 +4609,41 @@ impl<'a> Checker<'a> {
             self.flow_facts
                 .normal_types
                 .insert(binding.id, current.non_nil());
+        }
+    }
+
+    /// A binding holds a value after it is initialized or assigned with one that
+    /// is statically not nil. `value` is the written expression, absent when the
+    /// stored value is computed from it. The written binding must already be
+    /// visible as `name`.
+    fn narrow_written(&mut self, name: &str, value: Option<&Expr>, actual: &Type) {
+        // A literal widened by its context reports the nullable context type.
+        let literal = value.is_some_and(|value| {
+            matches!(
+                value.node(),
+                Expr::Array(_) | Expr::Tuple(_) | Expr::Record(_)
+            )
+        }) && !matches!(actual, Type::Never | Type::Poison);
+        if !self.normal_reachable
+            || self.writes.deferred.contains(name)
+            || !(literal || actual.is_never_nil())
+        {
+            return;
+        }
+        let binding = match self.local(name) {
+            Some(binding) => binding,
+            None => match self
+                .resolve(name, None)
+                .and_then(|name| self.globals.get(&name))
+            {
+                Some(binding) => binding.clone(),
+                None => return,
+            },
+        };
+        if binding.ty.is_nullable() && type_compatible(&binding.ty, actual) {
+            self.flow_facts
+                .normal_types
+                .insert(binding.id, binding.ty.non_nil());
         }
     }
 
@@ -4638,9 +4843,14 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// A default runs only when its argument is omitted, so neither it nor the
+    /// code around it may rely on the facts established by another default.
     fn defaults(&mut self, fields: &[StructField]) {
+        let flow = std::mem::take(&mut self.flow_facts);
         for field in fields {
             if let Some(value) = &field.default {
+                self.writes.expr(value);
+                self.flow_facts = FlowFacts::default();
                 let expected = field
                     .ty
                     .as_ref()
@@ -4663,16 +4873,38 @@ impl<'a> Checker<'a> {
                 }
             }
         }
+        self.flow_facts = flow;
     }
 
     fn block(&mut self, block: &Block) -> Type {
         self.block_expecting(block, None)
     }
 
-    /// Check a block whose value is never used.
+    /// Check a block emitted as a statement.
     fn discarded_block(&mut self, block: &Block) -> Type {
         self.discard_tail(block);
+        self.statement_tail(block);
         self.block(block)
+    }
+
+    fn statement_tail(&mut self, block: &Block) {
+        if let Some(tail) = &block.tail {
+            self.statements.insert(crate::mutability::expr_id(tail));
+        }
+    }
+
+    /// Whether an Error that runs no branch of an expression emitted as a value
+    /// is its value, after which execution continues here.
+    fn error_continues(&self, expr: &Expr) -> bool {
+        !self.statements.contains(&crate::mutability::expr_id(expr))
+    }
+
+    /// Check an expression that receives an Error before any handler does.
+    fn inspected<T>(&mut self, check: impl FnOnce(&mut Self) -> T) -> T {
+        let handlers = std::mem::take(&mut self.handlers);
+        let result = check(self);
+        self.handlers = handlers;
+        result
     }
 
     fn discard(&mut self, expr: &Expr) {
@@ -4839,6 +5071,10 @@ impl<'a> Checker<'a> {
                         },
                         span.as_ref(),
                     );
+                    // A destructured component is not narrowed.
+                    if valid && matches!(pattern, BindingPattern::Name(_)) {
+                        self.narrow_written(&name, Some(value), &actual);
+                    }
                 }
                 if actual == Type::Never {
                     return Type::Never;
@@ -4900,6 +5136,9 @@ impl<'a> Checker<'a> {
                     },
                     stmt.span(),
                 );
+                if valid {
+                    self.narrow_written(name, Some(value), &actual);
+                }
                 if actual == Type::Never {
                     return Type::Never;
                 }
@@ -4922,7 +5161,7 @@ impl<'a> Checker<'a> {
                 if invalid_target {
                     return Type::Nil;
                 }
-                return self.assignment(target, element, value, actual, value.span());
+                return self.assignment(target, element, value, actual, true);
             }
             Stmt::Assign { target, value } => {
                 // As in emission, an indexed target's receiver and index run
@@ -4934,6 +5173,18 @@ impl<'a> Checker<'a> {
                         _ => self.expr(target),
                     };
                     if matches!(expected.non_nil(), Type::Array(_)) {
+                        // The emitter types an empty array from the array that
+                        // the variable holds, which is not there to copy when a
+                        // nilable variable holds `nil`.
+                        if let Some(declared) = self
+                            .binding_for_value(target)
+                            .map(|binding| binding.ty)
+                            .filter(Type::is_nullable)
+                            && let Some(annotation) = self.type_annotation_for(&declared.non_nil())
+                        {
+                            self.literal_types
+                                .insert(crate::mutability::expr_id(value), annotation);
+                        }
                         expected.non_nil()
                     } else {
                         self.expr(value)
@@ -4941,7 +5192,7 @@ impl<'a> Checker<'a> {
                 } else {
                     self.expr(value)
                 };
-                return self.assignment(target, element, value, actual, value.span());
+                return self.assignment(target, element, value, actual, false);
             }
             Stmt::Use {
                 module,
@@ -4990,6 +5241,7 @@ impl<'a> Checker<'a> {
             }
             Stmt::Expr(expr) => {
                 self.discard(expr);
+                self.statements.insert(crate::mutability::expr_id(expr));
                 let actual = self.expr(expr);
                 if contains_unresolved_empty_array(&actual) {
                     self.error(
@@ -5011,14 +5263,23 @@ impl<'a> Checker<'a> {
                 let in_cleanup = std::mem::replace(&mut self.in_cleanup, true);
                 // Cleanup runs later, after writes this point cannot see.
                 let flow = self.flow_facts.clone();
-                self.flow_facts.normal_types.retain(|id, _| {
-                    self.scopes
-                        .iter()
-                        .flat_map(|scope| scope.bindings.values())
-                        .chain(self.globals.values())
-                        .any(|binding| binding.id == *id && !binding.mutable)
-                });
+                let constant: HashSet<usize> = self
+                    .scopes
+                    .iter()
+                    .flat_map(|scope| scope.bindings.values())
+                    .chain(self.globals.values())
+                    .filter(|binding| !binding.mutable)
+                    .map(|binding| binding.id)
+                    .collect();
+                self.flow_facts
+                    .normal_types
+                    .retain(|id, _| constant.contains(id));
+                self.flow_facts
+                    .error_excluded
+                    .retain(|id| constant.contains(id));
+                self.handlers += 1;
                 self.discarded_block(body);
+                self.handlers -= 1;
                 self.flow_facts = flow;
                 self.loops = loops;
                 self.in_cleanup = in_cleanup;
@@ -5030,6 +5291,8 @@ impl<'a> Checker<'a> {
             } => {
                 self.discard_tail(body);
                 self.discard_tail(catch_block);
+                // The body is emitted as a value, the handler as a statement.
+                self.statement_tail(catch_block);
                 if self.try_blocks(body, catch_name, catch_block, None, false) == Type::Never {
                     return Type::Never;
                 }
@@ -5077,7 +5340,7 @@ impl<'a> Checker<'a> {
                 then_block,
                 else_block,
             } => {
-                let ty = self.expr(value);
+                let ty = self.inspected(|checker| checker.expr(value));
                 let base_flow = self.flow_facts.clone();
                 self.scopes.push(Scope::default());
                 self.define(
@@ -5711,16 +5974,20 @@ impl<'a> Checker<'a> {
         element: Option<Type>,
         value: &Expr,
         mut actual: Type,
-        span: Option<&SourceSpan>,
+        compound: bool,
     ) -> Type {
+        let span = value.span();
         match target.node() {
             Expr::Ident(name) => {
+                let mut global = None;
                 let binding = self.local(name).or_else(|| {
                     self.resolve(name, target.span()).and_then(|n| {
                         self.access_facts
                             .globals
                             .insert(crate::mutability::expr_id(target), n.clone());
-                        self.globals.get(&n).cloned()
+                        let binding = self.globals.get(&n).cloned();
+                        global = Some(n);
+                        binding
                     })
                 });
                 if let Some(binding) = binding {
@@ -5732,9 +5999,9 @@ impl<'a> Checker<'a> {
                         .clone();
                     actual = self.contextualized_literal_type(value, actual, &expected);
                     // Writes invalidate pattern knowledge, including
-                    // overlays in enclosing arms. Do not infer new facts
-                    // from conditional writes without a CFG join.
-                    if binding.mutable && self.normal_reachable {
+                    // overlays in enclosing arms, also in code that looks
+                    // unreachable.
+                    if binding.mutable {
                         self.flow_facts.forget(binding.id);
                         for scope in &mut self.scopes {
                             for entry in scope.bindings.values_mut() {
@@ -5751,16 +6018,37 @@ impl<'a> Checker<'a> {
                             target.span(),
                         );
                     }
+                    if let Some(writes) = global
+                        .as_ref()
+                        .and_then(|global| self.pending_globals.get_mut(global))
+                    {
+                        writes.push((actual.clone(), span.cloned()));
+                    }
                     if let Some((id, initial)) = binding.inferred {
                         if actual == Type::Dynamic {
-                            self.dynamic_bindings.insert(id);
+                            if let Some(global) = global {
+                                // Later writes in this check see the wider type.
+                                if let Some(binding) = self.globals.get_mut(&global) {
+                                    binding.ty = Type::Dynamic;
+                                }
+                                self.dynamic_globals.insert(global);
+                            } else {
+                                self.dynamic_bindings.insert(id);
+                            }
                         } else if initial != Type::Dynamic {
+                            let inferred_nil = initial == Type::Nil;
+                            let diagnostics = self.diagnostics.len();
                             self.assignable_type(
                                 initial,
                                 actual.clone(),
                                 span,
                                 &format!("`{name}`"),
                             );
+                            if inferred_nil && self.diagnostics.len() > diagnostics {
+                                self.diagnostics[diagnostics].helps.push(format!(
+                                    "the type of `{name}` comes from its `nil` initializer; annotate the declaration with a nullable type `T?`"
+                                ));
+                            }
                         }
                     } else {
                         self.assignable_type(
@@ -5769,6 +6057,9 @@ impl<'a> Checker<'a> {
                             span,
                             &format!("`{name}`"),
                         );
+                    }
+                    if binding.mutable {
+                        self.narrow_written(name, (!compound).then_some(value), &actual);
                     }
                 } else {
                     self.error(
@@ -5836,8 +6127,19 @@ impl<'a> Checker<'a> {
             (left_false, left_true)
         };
         self.flow_facts = entry;
-        let (right_type, right_true, right_false) = self.branch(right);
-        let (true_flow, false_flow) = if op == BinOp::And {
+        let (mut right_type, right_true, right_false) = self.branch(right);
+        // A right operand without a normal result, such as a `return`, leaves
+        // only the paths that skip it.
+        let always_runs = Expr::Bool(op == BinOp::And);
+        let diverges = right_type == Type::Never
+            && left_type != Type::Never
+            && !equivalent_expression(left, &always_runs);
+        if diverges {
+            right_type = Type::concrete(VarType::Bool);
+        }
+        let (true_flow, false_flow) = if diverges {
+            (skipped.clone(), skipped)
+        } else if op == BinOp::And {
             (right_true, FlowFacts::join([skipped, right_false]))
         } else {
             (FlowFacts::join([skipped, right_true]), right_false)
@@ -5874,7 +6176,9 @@ impl<'a> Checker<'a> {
         used: bool,
     ) -> Type {
         let base_flow = self.flow_facts.clone();
+        self.handlers += 1;
         let success = self.block_expecting(body, expected);
+        self.handlers -= 1;
         let success_flow = self.flow_facts.clone();
         self.flow_facts = base_flow;
         // A failure may happen after any of the body's writes.
@@ -6758,6 +7062,10 @@ impl<'a> Checker<'a> {
                 let saved_loop_breaks = std::mem::take(&mut self.loop_breaks);
                 let saved_flow = std::mem::take(&mut self.flow_facts);
                 let saved_reachable = self.normal_reachable;
+                // The closure may run later: no handler or `defer` block around
+                // its creation applies to its body.
+                let saved_handlers = std::mem::take(&mut self.handlers);
+                let saved_cleanup = std::mem::take(&mut self.in_cleanup);
                 self.in_function = true;
                 self.in_async = false;
                 self.normal_reachable = true;
@@ -6786,6 +7094,8 @@ impl<'a> Checker<'a> {
                 self.loop_breaks = saved_loop_breaks;
                 self.flow_facts = saved_flow;
                 self.normal_reachable = saved_reachable;
+                self.handlers = saved_handlers;
+                self.in_cleanup = saved_cleanup;
                 if !valid {
                     Type::Poison
                 } else {
@@ -6950,7 +7260,7 @@ impl<'a> Checker<'a> {
                         expr.span(),
                     );
                 }
-                match self.expr(inner) {
+                match self.inspected(|checker| checker.expr(inner)) {
                     Type::ErrorValue => Type::Never,
                     ty => ty,
                 }
@@ -7137,7 +7447,11 @@ impl<'a> Checker<'a> {
                 args,
             } => self.associated_call(target, method, type_arguments, args, expr, None),
             Expr::MethodCall(receiver_expr, method, args) => {
-                let receiver = self.expr(receiver_expr);
+                let receiver = if matches!(method.as_str(), "unwrap" | "expect" | "error_kind") {
+                    self.inspected(|checker| checker.expr(receiver_expr))
+                } else {
+                    self.expr(receiver_expr)
+                };
                 if let Some(result) = self.probe_method_call(expr, &receiver, method, args) {
                     return result;
                 }
@@ -7461,6 +7775,9 @@ impl<'a> Checker<'a> {
                 if !used {
                     self.discard_tail(block);
                 }
+                if matches!(expr.node(), Expr::Block(_)) && !self.error_continues(expr) {
+                    self.statement_tail(block);
+                }
                 self.block_expecting(block, hint.as_ref())
             }
             Expr::Match {
@@ -7468,7 +7785,11 @@ impl<'a> Checker<'a> {
                 arms,
                 exhaustive,
             } => {
-                let actual = self.expr(value);
+                let actual = self.inspected(|checker| checker.expr(value));
+                // Only an exhaustive `match` is emitted as a statement.
+                let statement = *exhaustive && !self.error_continues(expr);
+                // Whether an Error can run no arm and continue after the match.
+                let mut error_continues = false;
                 let mut result = None;
                 let mut covered = std::collections::HashSet::new();
                 let mut wildcard = false;
@@ -7485,7 +7806,8 @@ impl<'a> Checker<'a> {
                         }
                         !writes.assigned.contains(name)
                             && (arms.iter().all(|arm| arm.guard.is_none())
-                                || !self.writes.captured.contains(name))
+                                || (!self.writes.captured.contains(name)
+                                    && !self.is_mutable_global(name)))
                     }
                     _ => true,
                 };
@@ -7622,11 +7944,24 @@ impl<'a> Checker<'a> {
                     let mut guard_rejected = None;
                     if let Some(guard) = &arm.guard {
                         let (_, true_flow, false_flow) = self.condition(guard);
+                        // A guard Error leaves the match without running an arm.
+                        if arm_reachable && !matches!(guard.node(), Expr::Bool(_)) {
+                            error_continues = self.handlers == 0;
+                            normal_exits.push(Self::condition_error_flow(
+                                guard,
+                                self.flow_facts.clone(),
+                                &true_flow,
+                                &false_flow,
+                            ));
+                        }
                         self.flow_facts = true_flow;
                         guard_rejected = Some(false_flow);
                     }
                     if !used {
                         self.discard_tail(&arm.body);
+                    }
+                    if statement {
+                        self.statement_tail(&arm.body);
                     }
                     let ty = self.block_expecting(&arm.body, hint.as_ref());
                     if arm_reachable && ty != Type::Never {
@@ -7701,7 +8036,21 @@ impl<'a> Checker<'a> {
                     } else if !nil_covered {
                         self.error("E2003", NILABLE_MATCH, expr.span());
                     } else {
-                        unmatched_flow = None;
+                        // An Error scrutinee matches none of the covering
+                        // patterns: a statement leaves with it, and a value is
+                        // that Error.
+                        let error_covered = scrutinee == Type::ErrorValue
+                            || covered.contains("Error")
+                            || covered.contains(crate::error::ERROR_TYPE)
+                            || matches!(value.node(), Expr::Ident(_))
+                                && self.binding_for_value(value).is_some_and(|binding| {
+                                    base_flow.error_excluded.contains(&binding.id)
+                                });
+                        if error_covered || statement {
+                            unmatched_flow = None;
+                        } else if unmatched_flow.is_some() {
+                            error_continues |= self.handlers == 0;
+                        }
                     }
                 }
                 if let Some(unmatched) = unmatched_flow {
@@ -7718,6 +8067,8 @@ impl<'a> Checker<'a> {
                 let result = result.unwrap_or(Type::Nil);
                 if !*exhaustive && !wildcard {
                     result.join(Type::Nil)
+                } else if error_continues && result == Type::Never {
+                    Type::ErrorValue
                 } else {
                     result
                 }
@@ -7731,6 +8082,9 @@ impl<'a> Checker<'a> {
                     self.discard_tail(body);
                     self.discard_tail(catch_block);
                 }
+                if !self.error_continues(expr) {
+                    self.statement_tail(catch_block);
+                }
                 self.try_blocks(body, catch_name, catch_block, hint.as_ref(), used)
             }
             Expr::If {
@@ -7741,6 +8095,13 @@ impl<'a> Checker<'a> {
                 let (condition, true_flow, false_flow) = self.condition(cond);
                 let reachable = self.normal_reachable;
                 let base_flow = self.flow_facts.clone();
+                // A value `if` is the Error of its condition and continues.
+                let error_flow = (reachable
+                    && self.error_continues(expr)
+                    && !matches!(cond.node(), Expr::Bool(_)))
+                .then(|| {
+                    Self::condition_error_flow(cond, base_flow.clone(), &true_flow, &false_flow)
+                });
                 let then_reachable = reachable && !matches!(cond.node(), Expr::Bool(false));
                 self.normal_reachable = then_reachable;
                 self.flow_facts = true_flow;
@@ -7748,6 +8109,11 @@ impl<'a> Checker<'a> {
                     self.discard(then_branch);
                     if let Some(else_branch) = else_branch {
                         self.discard(else_branch);
+                    }
+                }
+                if !self.error_continues(expr) {
+                    for branch in std::iter::once(then_branch).chain(else_branch) {
+                        self.statements.insert(crate::mutability::expr_id(branch));
                     }
                 }
                 let a = self.expr_with_expected_result(then_branch, hint.as_ref());
@@ -7760,7 +8126,8 @@ impl<'a> Checker<'a> {
                 });
                 let else_flow = self.flow_facts.clone();
                 self.normal_reachable = reachable;
-                let mut exits = Vec::new();
+                let error_continues = error_flow.is_some() && self.handlers == 0;
+                let mut exits: Vec<_> = error_flow.into_iter().collect();
                 if then_reachable && a != Type::Never {
                     exits.push(then_flow);
                 }
@@ -7777,6 +8144,8 @@ impl<'a> Checker<'a> {
                     || (b == Type::Never && matches!(cond.node(), Expr::Bool(false)))
                 {
                     Type::Never
+                } else if error_continues && a == Type::Never && b == Type::Never {
+                    Type::ErrorValue
                 } else {
                     self.join_values(a, b, used)
                 }
@@ -7793,7 +8162,10 @@ impl<'a> Checker<'a> {
         expected: Option<&Type>,
         used: bool,
     ) -> Type {
-        let lhs = self.expr(value);
+        let lhs = match kind {
+            FallbackKind::Nil => self.expr(value),
+            FallbackKind::Error => self.inspected(|checker| checker.expr(value)),
+        };
         let alternative = match (kind, lhs.clone()) {
             (FallbackKind::Nil, Type::Nil) => Type::Never,
             (FallbackKind::Nil, Type::Primitive(VarType::Nil, _)) => Type::Never,
@@ -7836,6 +8208,15 @@ impl<'a> Checker<'a> {
         }
         if !can_fallback {
             return lhs;
+        }
+        if kind == FallbackKind::Nil
+            && alternative == Type::Never
+            && rhs == Type::Never
+            && lhs != Type::Never
+            && !matches!(value.node(), Expr::Nil)
+            && self.handlers == 0
+        {
+            return Type::ErrorValue;
         }
         let result = self.join_values(alternative.clone(), rhs.clone(), used);
         if result == Type::Dynamic && alternative != Type::Dynamic && rhs != Type::Dynamic {

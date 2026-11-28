@@ -318,10 +318,29 @@ Converting an Error propagates it
 rather than rendering it. Characters compare by scalar value and do not support
 arithmetic.
 
-Local bindings infer available normal types. Unknown write constraints can leave a
-var dynamic. An unannotated global `var` is dynamic even when its initializer has a known
-type, so none of its uses are checked statically, including uses of a value that may be
-`nil`; annotate it to get those checks. Crossing from a dynamic
+Bindings infer available normal types. An unannotated `var`, local or global, takes the
+type of its initializer, and later writes must match it. Writing a dynamic value makes
+the var dynamic; a write of a known, contradicting type remains an error. For a global
+`var` this considers every write in the program, in any function or module: one dynamic
+write makes the global dynamic everywhere. A `var` initialized with `nil` admits only
+`nil`, so annotate it, as in `var cached: Node? = nil;`. A `var` initialized with a
+caught Error binding is dynamic. Annotate a global `var` to fix its type regardless of its writes.
+
+```cog
+struct Node { value: int }
+fn find() -> Node? { nil }
+
+var count = 0;      // int: `count = "text";` is an error
+var cached = find(); // Node?: `cached.value` needs a nil check
+
+fn main() -> nil {
+    count += 1;
+    if cached == nil { cached = Node(value: count); }
+    const value: int = cached.value;
+}
+```
+
+Crossing from a dynamic
 value to an annotated type requires `as`. An unannotated parameter or result may be
 dynamic, but arrays carry their element-type invariant on the shared object itself.
 Known mismatches are rejected statically; mutations through dynamic code are checked
@@ -359,8 +378,10 @@ values keep their runtime checks.
 
 ### Narrowing
 
-A check proves that a binding is not `nil` on the paths where the check holds:
+A check or a write proves that a binding is not `nil` on the paths where it holds:
 
+- a declaration or assignment with a value whose static type excludes `nil`, as in
+  `var x: int? = 5;` or `if x == nil { x = load(); }` where `load` returns `int`;
 - `x == nil` and `x != nil` in `if` and `while` conditions and match guards, combined with
   `&&`, `||`, and `!`;
 - an early exit such as `if x == nil { return; }`, `break`, `continue`, or `crash`;
@@ -408,17 +429,39 @@ fn main() -> nil {
 ```
 
 Only bindings narrow: constants, parameters, and variables. Fields and elements can change
-through other references, so bind them to a `const` first. Code is checked in evaluation
-order: in `target[index] = value`, the target and index are checked and evaluated before the
-value, and a proof that the index expression ends does not apply to the value. A proof about a variable ends when
-it is assigned, including anywhere in a loop that is entered afterwards. A variable captured
-by a closure with `[var name]`, and a mutable global, lose their proofs at every call and
-`await`. A variable assigned in a `defer` block is never narrowed.
+through other references, so bind them to a `const` first. A destructuring declaration
+does not narrow its names. Code is checked in evaluation order: in
+`target[index] = value`, the target and index are checked and evaluated before the value,
+and a proof that the index expression ends does not apply to the value.
 
-A non-nil initializer or assignment does not narrow a declared `int?` to `int`. An
-unannotated local `var` takes the type of its initializer, so write
-`var current: Node? = head;` when `nil` is assigned later. An unannotated global `var` is
-dynamic: write `var cached: Node? = find();` to have its uses checked.
+A write replaces what was known about a variable. After it, the variable is proven only if
+the written value cannot be `nil`; writing `nil`, a nullable or dynamic value, or a caught
+Error binding proves nothing. Where paths meet, only a proof that holds on all of them
+remains, including the paths that skip a `??`, `?!`, `&&`, or `||` right operand, fail a
+`match` guard, or enter a `catch` from anywhere in its `try` body. A loop discards the
+proofs of every variable it assigns before it is entered, even if all of those writes are
+non-`nil`.
+
+Paths taken for an [Error](ERRORS.md) count too. An exhaustive `match` runs no arm when
+its value is an Error that no pattern covers. Like an `if` with an Error condition,
+a value `match` yields that Error, while a statement returns it or enters the `catch`.
+Assignments in every arm can therefore prove a variable after a statement `match`,
+but the unmatched Error path of a value `match` contributes no proof. An Error in a
+guard also leaves the `match` without running an arm and execution continues, so a
+guarded `match` proves only what holds on that path too, and a function cannot end in a
+guarded `match` statement whose arms all return. A partial `when` continues when its
+pattern does not match, including when its value is an Error.
+
+A variable captured by a closure with `[var name]`, and a mutable global, lose their
+proofs at every call, including the calls made by `==` on structs and by custom
+iteration, and at every `await`. A global is therefore proven only within one function,
+between such points, and its declared type, not its initializer, applies when a function
+starts. A variable assigned in a `defer` block is never narrowed.
+
+The narrowed type is the type of the read: after `var head: Node? = Node(value: 1,
+next: nil);`, an unannotated `var current = head;` is a `Node`, `[head]` is a `Node[]`,
+and a generic call infers `Node`. Declare `var current: Node? = head;` when `nil` is
+assigned later.
 
 Array element types and generic type arguments are exact, including the nullability inside
 function types: `int[]` is not `int?[]`, `Box[int]` is not `Box[int?]`, and
@@ -430,8 +473,10 @@ A literal takes the declared element type in a binding initializer, argument, co
 field or field default, or function result, also through blocks, `if`, `match`, `try`, and
 `??` branches in those positions, so `const values: int?[] = [1, 2];` and
 `const picked: int?[] = if found { [1] } else { [] };` are valid. Assigning such a literal to
-an existing variable is not yet supported. A generic constructor selects a nullable instance
-from the declared destination or parameter, as in `const box: Box[int?] = Box(value: 1);`.
+an existing variable is not yet supported, except that an empty literal assigned directly, as
+in `items = [];`, takes the element type of an `int?[]?` or other nilable array variable. A
+generic constructor selects a nullable instance from the declared destination or parameter,
+as in `const box: Box[int?] = Box(value: 1);`.
 
 ## Functions, arguments, and results
 
@@ -692,8 +737,9 @@ structs with the same fields do not match.
 An unguarded struct arm makes a `match` exhaustive when the scrutinee's static type is that
 struct. A nullable scrutinee such as `Person?` also needs an unguarded `nil` arm or `_`, and
 the same applies to a nullable enum. A dynamic scrutinee, or one of another type, still needs
-`_`. As with exhaustive enum matches, an Error scrutinee matches no struct arm and the `match`
-yields nil; add an `Error` or `_` arm to handle it. Generic struct templates such as `Box`
+`_`. As with exhaustive enum matches, an Error scrutinee matches no struct arm: a value
+`match` yields the Error, and a statement returns it or enters the `catch`. Add an
+`Error` or `_` arm to handle it. Generic struct templates such as `Box`
 cannot be tested because a pattern cannot name type arguments. Struct patterns with field
 bindings are not supported.
 

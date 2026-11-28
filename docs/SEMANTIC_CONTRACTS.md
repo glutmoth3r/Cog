@@ -32,7 +32,7 @@ not automatically planned.
 | nil_01..02, tail_01..08 | Singleton nil, unified tails/discard, every normal result exit checked, cleanup snapshots, no loop/defer result collection |
 | binding_01..05, sequence_01 | Reachable mutating use for local var, available static inference, const access restrictions, transitive mutating calls, method capability checks |
 | flow_01 | Excluding Error does not remove nullable from the declared normal type |
-| nullable_01/04/05/07/08 | Nullable boundaries remain declared; nonterminal arms/writes do not exclude nil; Error exclusion and !! do not unwrap nil; ?? can produce a nonnullable normal result |
+| nullable_01/04/05/07/08 | Nullable boundaries remain declared; nonterminal arms and writes of possibly-nil values do not exclude nil; Error exclusion and !! do not unwrap nil; ?? can produce a nonnullable normal result |
 | phase_01..07, phase_10..17, comptime_01..03 | Scalars, arrays, tuples, structs, and enums evaluate before runtime lowering. Type-valued bindings substitute recursively into annotations and are erased. Patterns and recovery operators preserve computational Error boundaries. Phase checks reject runtime inputs and forbidden effects. Comptime callables are omitted from runtime artifacts. |
 
 **Intentional design decision:** Error is a computational state of an expression
@@ -79,8 +79,9 @@ Cycle and resource-limit behavior remain separate serialization contracts.
 
 The checker keeps each binding's declared normal type separate from its
 path-sensitive effective normal type and independent Error-exclusion fact.
-Non-nil initialization does not narrow `T?`. A terminating nil arm narrows its
-normal successor to T; a positive type pattern narrows inside its matched arm.
+Initialization or assignment with a value whose static type excludes nil narrows
+a `T?` binding to T on that path. A terminating nil arm narrows its normal
+successor to T; a positive type pattern narrows inside its matched arm.
 Reads use the effective type while writes remain checked against the declared
 contract. No cast is needed after a valid proof.
 
@@ -99,12 +100,27 @@ fn required(value: int?) -> int {
 | nullable_03 | Terminal crash in nil arm narrows the normal successor |
 | nullable_06 | Nil exclusion preserves independent Error identity/payload/state |
 | nullable_09 | Positive type arm narrows return/tail; later writes invalidate the fact |
+| nullable_10 | A statically non-nil initializer or assignment narrows the binding; writes that may store nil, and joins with an unwritten path, do not |
+| nullable_11 | An unannotated global var has its initializer type; a dynamic write anywhere in the program makes it dynamic, including forward closure writes and generic instances; calls end its flow proofs |
 | flow_02 | A terminating Error arm excludes Error on its normal successor |
 | flow_03 | Calls invalidate mutable refinements when their effects are unknown |
 
 A nonterminating arm joins with unmatched paths and does not exclude nil/Error.
-Reassignment invalidates the binding's facts. Calls and method calls conservatively
-invalidate facts for mutable bindings because effect summaries are not available.
+Reassignment replaces the binding's facts: it keeps a non-nil proof only for the
+written value, never for a binding assigned in a `defer` block. Loops discard the
+proofs of the bindings they assign before they are entered. Calls and method calls,
+including struct equality and the iteration protocol, and `await` conservatively
+invalidate facts for mutable globals and mutably captured locals because effect
+summaries are not available. A parameter or field default is checked without the
+facts of other code, and a match guard prevents a pattern from narrowing a global
+or captured scrutinee that the guard may rebind. The paths on which an Error skips
+every branch join the others when execution continues: an unmatched Error scrutinee
+of a value `match`, an Error guard, and an Error condition of a value `if`, even when
+all branches return. An exhaustive statement `match` instead passes its unmatched
+Error to the enclosing `catch` or returns it, as a statement `if` does. Assignments
+in every normally completing arm therefore prove a binding after the statement.
+Fields and elements are never narrowed. Global types converge precisely, with each
+repeated analysis charged to the specialization budget.
 Conditional/match joins retain only facts common to every normally reachable exit;
 shadow bindings have separate identities. Excluding nil does not exclude Error,
 and excluding Error does not exclude nil. Refinement is knowledge, not mutation

@@ -91,6 +91,8 @@ impl<'a> Checker<'a> {
             bigint_range_expressions,
             literal_types,
             dynamic_bindings,
+            dynamic_globals,
+            pending_globals,
             unresolved_empty_arrays;
             {
                 self.probe = Some(function.type_params.clone());

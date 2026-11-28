@@ -1224,11 +1224,11 @@ fn poison_06_typed_encoding_observes_the_component_it_needs() {
 fn flow_01_excluding_error_does_not_remove_nullable_from_the_nominal_type() {
     rejects_semantically(
         r#"
-        fn main() {
-            const value: int? = 7;
+        fn check(value: int?) {
             when value is Error { crash(value); }
             const wrong: int = value;
         }
+        fn main() { check(7); }
         "#,
         &["type mismatch", "int?"],
     );
@@ -1237,13 +1237,13 @@ fn flow_01_excluding_error_does_not_remove_nullable_from_the_nominal_type() {
 #[test]
 fn nullable_01_declared_nullable_cannot_be_returned_as_nonnullable() {
     for body in [
-        "fn value() -> int { const a: int? = 10; return a; } fn main() {}",
+        "fn value(b: int?) -> int { const a: int? = b; return a; } fn main() {}",
         "fn value(a: int?) -> int { return a; } fn main() {}",
     ] {
         rejects_semantically(body, &["return value", "int?"]);
     }
     rejects_semantically(
-        "fn value() -> int { const a: int? = 10; a } fn main() {}",
+        "fn value(b: int?) -> int { const a: int? = b; a } fn main() {}",
         &["normal result", "int?"],
     );
 }
@@ -1429,6 +1429,60 @@ fn nullable_08_nil_fallback_removes_nullable_without_recovering_error() {
         }
         "#,
         "10\n0\npreserved\n",
+    );
+}
+
+#[test]
+fn nullable_10_non_nil_writes_narrow_until_a_possibly_nil_write() {
+    output(
+        r#"
+        fn load() -> int { 7 }
+        fn cached(start: int?) -> int {
+            var value = start;
+            if value == nil { value = load(); }
+            value
+        }
+        fn initialized() -> int { const a: int? = 10; a }
+        fn main() {
+            io::println(cached(nil)); io::println(cached(3));
+            io::println(initialized());
+        }
+        "#,
+        "7\n3\n10\n",
+    );
+    for body in [
+        "fn value(b: int?) -> int { var a: int? = 1; a = b; return a; } fn main() {}",
+        "fn value() -> int { var a: int? = 1; a = nil; return a; } fn main() {}",
+        "fn value(c: bool) -> int { var a: int? = nil; if c { a = 1; } return a; } fn main() {}",
+        "fn value(c: bool) -> int { var a: int? = nil; while c { a = 1; } return a; } fn main() {}",
+        "var a: int? = 1; fn value() -> int { return a; } fn main() {}",
+    ] {
+        rejects_semantically(body, &["return value", "int?"]);
+    }
+}
+
+#[test]
+fn nullable_11_global_var_types_come_from_initializers_and_all_writes() {
+    output(
+        r#"
+        var count = 1;
+        var loose = 1;
+        fn store(value) { loose = value; }
+        fn main() {
+            count += 1;
+            store("text");
+            io::println(count); io::println(loose);
+        }
+        "#,
+        "2\ntext\n",
+    );
+    rejects_semantically(
+        "var count = 1; fn main() { count = \"text\"; }",
+        &["declared as int"],
+    );
+    rejects_semantically(
+        "var loose = 1; fn store(value) { loose = value; } fn read() -> int { loose } fn main() {}",
+        &["dynamic"],
     );
 }
 

@@ -891,6 +891,8 @@ struct Codegen<'a> {
     active_defers: Vec<Deferred>,
     error_handler: Option<ErrorHandler>,
     observed_propagation_call: Option<crate::analysis::CallSite>,
+    // The exhaustive `match` being emitted as a statement.
+    statement_match: Option<usize>,
     // Snapshot normal result or primary Error while executing exited cleanup.
     cleanup_primary: Option<usize>,
     cleanup_boundary: Option<CleanupBoundary>,
@@ -1180,6 +1182,7 @@ fn lower_with_modules_and_names(
         active_defers: Vec::new(),
         error_handler: None,
         observed_propagation_call: None,
+        statement_match: None,
         cleanup_primary: None,
         cleanup_boundary: None,
         function_result_type: None,
@@ -4521,7 +4524,13 @@ impl<'a> Codegen<'a> {
             Expr::Block(block) | Expr::Capture(block) => {
                 self.compile_block_as_expr(block, scopes)?;
             }
-            Expr::Match { value, arms, .. } => {
+            Expr::Match {
+                value,
+                arms,
+                exhaustive,
+            } => {
+                let statement =
+                    self.statement_match.take() == Some(crate::mutability::expr_id(expr));
                 scopes.push();
                 self.compile_handled_expr(value, scopes)?;
                 let value_slot = scopes.next_slot;
@@ -4591,10 +4600,35 @@ impl<'a> Codegen<'a> {
                         self.validate_condition(scopes, Some(end))?;
                         self.out.jump(Instruction::JumpIfFalse(0), next);
                     }
-                    self.compile_block_as_expr(&arm.body, scopes)?;
+                    if statement {
+                        self.compile_block_with_deferred(
+                            &arm.body,
+                            scopes,
+                            self.active_defers.clone(),
+                        )?;
+                        self.out.emit(Instruction::Push(Value::Nil));
+                    } else {
+                        self.compile_block_as_expr(&arm.body, scopes)?;
+                    }
                     self.out.jump(Instruction::Jump(0), end);
                     self.out.bind(next);
                     scopes.pop();
+                }
+                let catches_all = arms.iter().any(|arm| {
+                    arm.guard.is_none() && matches!(arm.pattern, MatchPattern::Wildcard)
+                });
+                if *exhaustive && !catches_all {
+                    // An Error that no arm matched behaves like an Error
+                    // condition of an `if`.
+                    self.out.emit(Instruction::Load(value_slot));
+                    if statement {
+                        self.propagate_control_error(scopes)?;
+                    } else {
+                        self.out
+                            .extend([Instruction::Dup, Instruction::IsType(ValueType::Error)]);
+                        self.out.jump(Instruction::JumpIfTrue(0), end);
+                    }
+                    self.out.emit(Instruction::Pop);
                 }
                 self.out.emit(Instruction::Push(Value::Nil));
                 self.out.bind(end);
@@ -4683,6 +4717,15 @@ impl<'a> Codegen<'a> {
                 catch_block,
             } => self.compile_try(body, catch_name, catch_block, scopes, false)?,
             _ => {
+                if matches!(
+                    expr.node(),
+                    Expr::Match {
+                        exhaustive: true,
+                        ..
+                    }
+                ) {
+                    self.statement_match = Some(crate::mutability::expr_id(expr));
+                }
                 self.compile_expr(expr, scopes)?;
                 self.observe_binding_result(expr, scopes)?;
                 self.out.emit(Instruction::Pop);

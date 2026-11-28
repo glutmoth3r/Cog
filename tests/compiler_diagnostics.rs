@@ -42,15 +42,21 @@ fn run(source: &str) -> String {
 }
 
 #[test]
-fn nullable_cannot_be_assigned_to_nonnullable_regardless_of_value() {
-    for value in ["nil", "10"] {
-        let errors = diagnostics(&format!(
-            "fn main() {{ const a: int? = {value}; const b: int = a; }}"
-        ));
+fn nullable_cannot_be_assigned_to_nonnullable_unless_proven() {
+    for source in [
+        "fn main() { const a: int? = nil; const b: int = a; }",
+        "fn f(a: int?) { const b: int = a; } fn main() {}",
+    ] {
+        let errors = diagnostics(source);
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(errors[0].message.contains("int?"));
         assert_eq!(errors[0].code, "E2001");
     }
+    // A non-nil initializer proves the binding.
+    assert_eq!(
+        run("fn main() { const a: int? = 10; const b: int = a; println(b); }"),
+        "10\n"
+    );
 }
 
 #[test]
@@ -136,7 +142,7 @@ fn parameter_assignments_are_checked() {
 #[test]
 fn nullable_is_checked_in_function_and_constructor_arguments() {
     let errors = diagnostics(
-        "struct P { x: int } fn f(x: int) {} fn main() { const a: int? = 10; f(a); P(a); P(x: a); }",
+        "struct P { x: int } fn f(x: int) {} fn g(a: int?) { f(a); P(a); P(x: a); } fn main() {}",
     );
     assert_eq!(errors.len(), 3, "{errors:?}");
 }

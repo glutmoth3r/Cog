@@ -661,7 +661,7 @@ fn a_struct_pattern_alone_does_not_cover_possible_nil_or_other_types() {
             nilable,
         ),
         (
-            "fn f() { const point: Point? = Point(x: 1); match point { Point => 1 }; }",
+            "fn f(source: Point?) { const point: Point? = source; match point { Point => 1 }; }",
             nilable,
         ),
         (
