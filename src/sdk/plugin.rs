@@ -9,9 +9,10 @@ use super::entry_allowed;
 use super::{Effects, Engine, Error, ErrorKind, Permissions, Signature, Type};
 use super::{NativeContext, Value};
 use crate::error::RuntimeError;
+use crate::heap::HeapRef;
 use crate::runtime::{AsyncWakeHandle, NativeAsyncFactory, NativeAsyncOperation, RuntimeContext};
 use crate::value::Value as VmValue;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
@@ -1040,6 +1041,17 @@ unsafe extern "C" fn inspect(
         Ok(())
     })
 }
+/// Copy a borrowed plugin view into a new VM bytes value.
+fn owned_bytes(view: &[u8]) -> Result<Value, Status> {
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(view.len())
+        .map_err(|_| abi::LIMIT)?;
+    bytes.extend_from_slice(view);
+    HeapRef::try_new(RefCell::new(bytes))
+        .map(|bytes| Value(VmValue::Bytes(bytes)))
+        .map_err(|_| abi::LIMIT)
+}
 unsafe extern "C" fn make(
     context: *mut c_void,
     input: *const ValueView,
@@ -1072,6 +1084,14 @@ unsafe extern "C" fn make(
                 let bytes =
                     unsafe { view(input.bytes, isize::MAX as usize) }.map_err(|_| abi::INVALID)?;
                 Value::string(std::str::from_utf8(bytes).map_err(|_| abi::INVALID)?)
+            }
+            3 => {
+                // SAFETY: the plugin supplies this readable byte view for the
+                // duration of the callback, as required by ABI v3.
+                let bytes =
+                    unsafe { view(input.bytes, isize::MAX as usize) }.map_err(|_| abi::INVALID)?;
+                frame.charge(bytes.len())?;
+                owned_bytes(bytes)?
             }
             7 => {
                 if input.len > MAX_HANDLES || (input.len != 0 && input.items.is_null()) {
@@ -1271,6 +1291,63 @@ mod tests {
         assert!(
             matches!(frame.get(last).unwrap().0, VmValue::Int(value) if value == (MAX_HANDLES - 1) as i64)
         );
+    }
+
+    #[test]
+    fn rust_plugin_helpers_create_values_through_the_host_table() {
+        let mut output = Vec::new();
+        let mut runtime = crate::runtime::RuntimeContext::new(
+            &mut output,
+            crate::runtime::VmCapabilities::default(),
+        );
+        let mut context = NativeContext {
+            inner: &mut runtime,
+        };
+        let mut frame = Frame {
+            context: &mut context,
+            id: 1,
+            values: Vec::new(),
+            error: None,
+            remaining_bytes: 3,
+        };
+        let mut result = 0;
+        // SAFETY: HOST, the frame and the output slot outlive this call.
+        let status = unsafe {
+            abi::dispatch(
+                &HOST,
+                (&mut frame as *mut Frame<'_, '_, '_>).cast(),
+                std::ptr::null(),
+                0,
+                &mut result,
+                |call| {
+                    let unsigned = call.make_uint(u64::MAX)?;
+                    assert_eq!(call.uint(unsigned)?, u64::MAX);
+                    let float = call.make_float(-2.5)?;
+                    let view = call.inspect(float)?;
+                    assert_eq!(view.kind(), Type::Float as u32);
+                    assert_eq!(view.number(), -2.5);
+                    for value in [false, true] {
+                        let boolean = call.make_boolean(value)?;
+                        let view = call.inspect(boolean)?;
+                        assert_eq!(view.kind(), Type::Bool as u32);
+                        assert_eq!(view.integer(), i64::from(value));
+                    }
+                    let mut source = [0, 0x80, 0xff];
+                    let bytes = call.make_bytes(&source)?;
+                    source.fill(1);
+                    let view = call.inspect(bytes)?;
+                    assert_eq!(view.kind(), Type::Bytes as u32);
+                    assert_eq!(view.bytes()?, [0, 0x80, 0xff]);
+                    // The budget is spent: only empty bytes still fit.
+                    let error = call.make_bytes(&source).unwrap_err();
+                    assert_eq!(error.message(), "host operation failed (4)");
+                    call.make_bytes(&[])
+                },
+            )
+        };
+        assert_eq!(status, abi::OK);
+        let value = &frame.get(result).unwrap().0;
+        assert!(matches!(value, VmValue::Bytes(bytes) if bytes.borrow().is_empty()));
     }
 
     #[test]

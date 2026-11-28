@@ -34,6 +34,12 @@ enum { COG_OUTPUT=1, COG_INPUT=2, COG_FS_READ=4, COG_FS_WRITE=8,
        COG_PROCESS=16, COG_PROCESS_INFO=32, COG_CLOCK=64, COG_SLEEP=128,
        COG_ENTROPY=256, COG_NETWORK=512 };
 typedef struct { const uint8_t *data; size_t len; } CogBytes;
+/* Input to make and output from inspect. make accepts COG_NIL, COG_INT,
+ * COG_UINT, COG_FLOAT (number), COG_BOOL (integer 0 or 1), COG_CHAR, COG_STR
+ * (UTF-8 bytes), COG_BYTES (bytes) and COG_ARRAY (items and len). It copies
+ * strings and bytes before returning, so the plugin keeps ownership of its
+ * buffer. Hosts that predate COG_BYTES support in make return
+ * COG_TYPE_MISMATCH for it. */
 typedef struct {
     uint32_t kind;
     uint64_t integer;

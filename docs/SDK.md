@@ -326,14 +326,27 @@ cog run examples/async_plugin_cancel.cog --plugin examples/async_plugin.kdl
   they are not addresses. In the current host's `uint64_t` representation, bits
   63..12 hold a 52-bit generation and bits 11..0 hold a zero-based slot index.
   This layout is opaque: plugins must not decode, construct, persist, or reuse
-  tokens. At most 4096 values are rooted per call; new string/array data consumes
-  the configured buffer budget. Generations use 52 bits per thread; exhaustion
+  tokens. At most 4096 values are rooted per call; new string/bytes/array data
+  consumes the configured buffer budget. Generations use 52 bits per thread; exhaustion
   after `2^52 - 1` calls fails without wrapping so expired handles cannot revive.
   Arbitrary nested/opaque Cog values can be forwarded unchanged.
-- `inspect` supports primitives, characters, strings and array length; other values
-  are opaque (Errors have a separate kind). `make` supports nil/int/uint/float/bool,
-  char, string and array; array access/mutation is checked. No VM internals or
-  Rust layouts are exposed.
+- `inspect` supports primitives, characters, strings, bytes and array length; other
+  values are opaque (Errors have a separate kind). `make` supports
+  nil/int/uint/float/bool, char, string, bytes and array; array access/mutation is
+  checked. No VM internals or Rust layouts are exposed.
+- `make` copies a string or bytes view before it returns, in synchronous calls and
+  async callbacks alike; the plugin keeps ownership of its buffer. Bytes need no
+  UTF-8, and an empty view may be null. The copy counts against the call's buffer
+  budget. Exceeding that budget, the handle limit, the VM heap object limit or
+  available memory returns `COG_LIMIT`. For bytes, a null nonempty view or a
+  length that no allocation can have returns `COG_INVALID` and consumes no
+  budget. As with other registered native results, Cog receives the value
+  read-only. Hosts that predate bytes support in `make` return
+  `COG_TYPE_MISMATCH`, although they report the same ABI version.
+- Rust callbacks using `abi::PluginCall` create results with `make_nil`,
+  `make_int`, `make_uint`, `make_float`, `make_boolean`, `make_character`,
+  `make_string`, `make_bytes` and `make_array`. Read float, bool and bytes
+  arguments through `inspect`.
   Safe Rust callbacks using `abi::PluginCall::inspect` receive an
   `InspectedValue`; its raw pointers are private, and returned byte/string slices
   are tied to the view's borrow. The raw C `CogValueView` pointers and handles

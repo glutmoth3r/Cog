@@ -1021,6 +1021,96 @@ fn oversized_plugin_output_views_are_rejected_without_default_limits() {
 }
 
 #[cfg(any(unix, windows))]
+fn values_engine(directory: &Directory) -> Engine {
+    let library = c_fixture(directory, "native_values_plugin", &[]);
+    let mut engine = Engine::new();
+    unsafe { engine.load_plugin(&library) }.unwrap();
+    engine
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn synchronous_plugin_calls_create_independent_bytes_values() {
+    let directory = Directory::new();
+    let engine = values_engine(&directory);
+    assert_eq!(
+        run_source(
+            &engine,
+            "@!include(\"std\") use values; use bytes; use io; fn main() { const made = values::copied(); io::println(bytes::len(made)); for index in 0..bytes::len(made) { io::println(bytes::get(made, index)); } io::println(bytes::len(values::empty())); io::println(values::invalid()); }",
+        ),
+        // A null view and an impossible length are both COG_INVALID.
+        "5\n67\n111\n103\n0\n255\n0\n22\n"
+    );
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn asynchronous_plugin_polls_create_bytes_results() {
+    let directory = Directory::new();
+    let engine = values_engine(&directory);
+    assert_eq!(
+        run_source(
+            &engine,
+            "@!include(\"std\") use values; use bytes; use io; @async fn main() -> nil { const made = await values::later(bytes::from_str(\"gzip\")); io::println(bytes::to_str(made, 0, bytes::len(made))); io::println(bytes::len(await values::later(bytes::new(0)))); }",
+        ),
+        "gzip\n0\n"
+    );
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn plugin_bytes_values_respect_the_buffer_handle_and_object_limits() {
+    let directory = Directory::new();
+    let engine = values_engine(&directory);
+    let run = |source: &str, limits: cog::sdk::Limits| {
+        let source =
+            format!("@!include(\"std\") use values; use io; use err; fn main() {{ {source} }}");
+        let program = engine.compile("values.cog", &source).unwrap();
+        let program = engine.decode(&program.encode().unwrap()).unwrap();
+        let mut output = Vec::new();
+        program
+            .run_in(&mut cog::sdk::RunContext::new(&mut output).with_limits(limits))
+            .unwrap();
+        String::from_utf8(output).unwrap()
+    };
+    // The per-call byte budget admits two values of four bytes and rejects the
+    // third with COG_LIMIT; the next call starts with a fresh budget.
+    let buffer = cog::sdk::Limits {
+        max_buffer_bytes: Some(10),
+        ..cog::sdk::Limits::default()
+    };
+    assert_eq!(
+        run(
+            "io::println(values::fill(4, 3)); io::println(values::fill(10, 1)); io::println(values::fill(11, 1));",
+            buffer
+        ),
+        "24\n10\n4\n"
+    );
+    // Two argument handles and the int result leave 4093 of the 4096 slots.
+    // Bytes that fill the frame make the next `make` return COG_LIMIT.
+    assert_eq!(
+        run(
+            "io::println(values::fill(0, 4093)); try { values::fill(0, 5000); } catch(e) { io::println(e.error_kind()); }",
+            cog::sdk::Limits::default()
+        ),
+        "40930\nNativeFailure\n"
+    );
+    let objects = cog::sdk::Limits {
+        max_heap_objects: Some(8),
+        ..cog::sdk::Limits::default()
+    };
+    // The loop stops with COG_LIMIT once live values reach the object limit, and
+    // values released at the end of one call can be reclaimed by the next.
+    assert_eq!(
+        run(
+            "const first = values::fill(1, 100); io::println(first % 10); io::println(first / 10 <= 8); io::println(values::fill(1, 100) == first);",
+            objects
+        ),
+        "4\ntrue\ntrue\n"
+    );
+}
+
+#[cfg(any(unix, windows))]
 #[test]
 fn build_outputs_cannot_replace_declared_or_explicit_plugin_files() {
     let directory = Directory::new();

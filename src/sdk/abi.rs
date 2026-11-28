@@ -38,8 +38,9 @@ impl Bytes {
 // to mutate the pointed-to bytes.
 unsafe impl Sync for Bytes {}
 
-/// Output from inspect, or input to make. Strings are UTF-8. For arrays make
-/// reads `items`; inspect returns the length only (use array_get for elements).
+/// Output from inspect, or input to make. Strings are UTF-8. make copies the
+/// `bytes` view of a string or bytes value. For arrays make reads `items`;
+/// inspect returns the length only (use array_get for elements).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ValueView {
@@ -364,6 +365,27 @@ impl PluginCall<'_> {
             ..ValueView::default()
         })
     }
+    pub fn make_uint(&self, value: u64) -> Result<Handle, Error> {
+        self.make(ValueView {
+            kind: Type::UInt as u32,
+            integer: value,
+            ..ValueView::default()
+        })
+    }
+    pub fn make_float(&self, value: f64) -> Result<Handle, Error> {
+        self.make(ValueView {
+            kind: Type::Float as u32,
+            number: value,
+            ..ValueView::default()
+        })
+    }
+    pub fn make_boolean(&self, value: bool) -> Result<Handle, Error> {
+        self.make(ValueView {
+            kind: Type::Bool as u32,
+            integer: u64::from(value),
+            ..ValueView::default()
+        })
+    }
     pub fn make_character(&self, value: char) -> Result<Handle, Error> {
         self.make(ValueView {
             kind: Type::Char as u32,
@@ -378,6 +400,16 @@ impl PluginCall<'_> {
         self.make(ValueView {
             kind: Type::Str as u32,
             bytes: Bytes::new(value.as_bytes()),
+            ..ValueView::default()
+        })
+    }
+    /// Copy `value` into a new bytes value. The copy counts against the
+    /// call's buffer budget. Hosts without bytes support in `make` reject it
+    /// with TYPE_MISMATCH.
+    pub fn make_bytes(&self, value: &[u8]) -> Result<Handle, Error> {
+        self.make(ValueView {
+            kind: Type::Bytes as u32,
+            bytes: Bytes::new(value),
             ..ValueView::default()
         })
     }
