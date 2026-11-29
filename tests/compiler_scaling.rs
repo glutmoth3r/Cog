@@ -77,6 +77,19 @@ fn default_values_nest_up_to_the_depth_limit() {
     }
 }
 
+/// Test threads have 2 MiB of stack, and an unoptimized compiler needs a
+/// clear margin below that for the deepest accepted nesting.
+#[test]
+fn the_deepest_default_values_leave_a_stack_margin() {
+    let output = std::thread::Builder::new()
+        .stack_size(1280 * 1024)
+        .spawn(|| run(&default_chain(64)))
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(output, "9\n");
+}
+
 #[test]
 fn exponential_default_expansions_are_diagnostics() {
     let mut tree = String::new();

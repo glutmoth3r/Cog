@@ -4496,6 +4496,117 @@ impl<'a> Codegen<'a> {
     }
 
     fn compile_expr_inner(&mut self, expr: &Expr, scopes: &mut Scopes) -> Result<(), CodegenError> {
+        // Default values nest through calls, so a call must not pay for the
+        // stack frame of every other expression in an unoptimized build.
+        match expr.node() {
+            Expr::Call(name, args) | Expr::SpecializedCall(name, _, args) => {
+                self.compile_call(expr, name, args, scopes)
+            }
+            Expr::AssociatedCall { method, args, .. } => {
+                self.compile_associated_call(expr, method, args, scopes)
+            }
+            _ => self.compile_other_expr(expr, scopes),
+        }
+    }
+
+    #[inline(never)]
+    fn compile_call(
+        &mut self,
+        expr: &Expr,
+        name: &str,
+        args: &[CallArgument],
+        scopes: &mut Scopes,
+    ) -> Result<(), CodegenError> {
+        let site = crate::analysis::expression_site(self.current_function.as_deref(), expr);
+        let function_specialization = self.call_specializations.get(&site);
+        let struct_specialization = self.struct_call_specializations.get(&site);
+        let resolved = if let Some(specialization) = struct_specialization {
+            specialization.clone()
+        } else if let Some(specialization) = function_specialization {
+            specialization.clone()
+        } else if self.inline_depth > 0 {
+            // A call in an inlined body names an inline candidate.
+            // The name belongs to the callee's module, so it is not
+            // resolved again from the function being compiled.
+            name.to_owned()
+        } else {
+            self.resolve_function_name(name, scopes)?
+        };
+        let module = resolved.rsplit_once("::").map(|(m, _)| m.to_owned());
+        if let Some(fields) = self.struct_defs.get(&resolved).cloned() {
+            self.compile_declared_call(
+                &resolved,
+                fields,
+                args,
+                module,
+                DeclaredCall::Record,
+                site.clone(),
+                scopes,
+            )?;
+        } else if let Some(variant) = self.enum_defs.get(&resolved).cloned() {
+            self.compile_declared_call(
+                &resolved,
+                &variant.payload,
+                args,
+                module,
+                DeclaredCall::Variant,
+                site.clone(),
+                scopes,
+            )?;
+        } else if let Some(sig) = self.functions.get(&resolved).cloned() {
+            self.compile_declared_call(
+                &resolved,
+                sig.params,
+                args,
+                sig.module,
+                DeclaredCall::Function,
+                site.clone(),
+                scopes,
+            )?;
+        } else if let Some(builtin) = Builtin::from_name(&resolved) {
+            self.compile_builtin_call(builtin, args, scopes)?;
+        } else {
+            return Err(CodegenError::new(format!("unknown function `{name}`")));
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn compile_associated_call(
+        &mut self,
+        expr: &Expr,
+        method: &str,
+        args: &[CallArgument],
+        scopes: &mut Scopes,
+    ) -> Result<(), CodegenError> {
+        let site = crate::analysis::expression_site(self.current_function.as_deref(), expr);
+        let resolved = self
+            .call_specializations
+            .get(&site)
+            .or_else(|| self.method_calls.get(&site))
+            .cloned()
+            .ok_or_else(|| {
+                CodegenError::new(format!("unresolved associated function `{method}()`"))
+            })?;
+        let Some(sig) = self.functions.get(&resolved).cloned() else {
+            return Err(CodegenError::new(format!(
+                "unknown associated function `{method}()`"
+            )));
+        };
+        self.compile_declared_call(
+            &resolved,
+            sig.params,
+            args,
+            sig.module,
+            DeclaredCall::Function,
+            site,
+            scopes,
+        )?;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn compile_other_expr(&mut self, expr: &Expr, scopes: &mut Scopes) -> Result<(), CodegenError> {
         // A literal inside a branch or argument takes the nullable element type
         // that its context declares.
         if matches!(expr.node(), Expr::Array(_) | Expr::Tuple(_))
@@ -4676,83 +4787,8 @@ impl<'a> Codegen<'a> {
                     .map(String::as_str);
                 self.compile_method_call(receiver, method, args, extension, site, scopes)?;
             }
-            Expr::Call(name, args) | Expr::SpecializedCall(name, _, args) => {
-                let site = crate::analysis::expression_site(self.current_function.as_deref(), expr);
-                let function_specialization = self.call_specializations.get(&site);
-                let struct_specialization = self.struct_call_specializations.get(&site);
-                let resolved = if let Some(specialization) = struct_specialization {
-                    specialization.clone()
-                } else if let Some(specialization) = function_specialization {
-                    specialization.clone()
-                } else if self.inline_depth > 0 {
-                    // A call in an inlined body names an inline candidate.
-                    // The name belongs to the callee's module, so it is not
-                    // resolved again from the function being compiled.
-                    name.clone()
-                } else {
-                    self.resolve_function_name(name, scopes)?
-                };
-                let module = resolved.rsplit_once("::").map(|(m, _)| m.to_owned());
-                if let Some(fields) = self.struct_defs.get(&resolved).cloned() {
-                    self.compile_declared_call(
-                        &resolved,
-                        fields,
-                        args,
-                        module,
-                        DeclaredCall::Record,
-                        site.clone(),
-                        scopes,
-                    )?;
-                } else if let Some(variant) = self.enum_defs.get(&resolved).cloned() {
-                    self.compile_declared_call(
-                        &resolved,
-                        &variant.payload,
-                        args,
-                        module,
-                        DeclaredCall::Variant,
-                        site.clone(),
-                        scopes,
-                    )?;
-                } else if let Some(sig) = self.functions.get(&resolved).cloned() {
-                    self.compile_declared_call(
-                        &resolved,
-                        sig.params,
-                        args,
-                        sig.module,
-                        DeclaredCall::Function,
-                        site.clone(),
-                        scopes,
-                    )?;
-                } else if let Some(builtin) = Builtin::from_name(&resolved) {
-                    self.compile_builtin_call(builtin, args, scopes)?;
-                } else {
-                    return Err(CodegenError::new(format!("unknown function `{name}`")));
-                }
-            }
-            Expr::AssociatedCall { method, args, .. } => {
-                let site = crate::analysis::expression_site(self.current_function.as_deref(), expr);
-                let resolved = self
-                    .call_specializations
-                    .get(&site)
-                    .or_else(|| self.method_calls.get(&site))
-                    .cloned()
-                    .ok_or_else(|| {
-                        CodegenError::new(format!("unresolved associated function `{method}()`"))
-                    })?;
-                let Some(sig) = self.functions.get(&resolved).cloned() else {
-                    return Err(CodegenError::new(format!(
-                        "unknown associated function `{method}()`"
-                    )));
-                };
-                self.compile_declared_call(
-                    &resolved,
-                    sig.params,
-                    args,
-                    sig.module,
-                    DeclaredCall::Function,
-                    site,
-                    scopes,
-                )?;
+            Expr::Call(..) | Expr::SpecializedCall(..) | Expr::AssociatedCall { .. } => {
+                unreachable!("calls are compiled separately")
             }
             Expr::Index(arr, idx) => {
                 self.compile_expr(arr, scopes)?;
