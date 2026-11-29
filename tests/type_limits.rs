@@ -152,3 +152,43 @@ fn a_generic_body_repeating_a_large_argument_is_not_built() {
         "{error}"
     );
 }
+
+/// Every later use of a rejected type would otherwise fail for no reason of its
+/// own.
+#[test]
+fn a_rejected_type_causes_no_follow_on_type_errors() {
+    for (first, step) in [
+        ("1", "(@, @)"),
+        ("1", "[@]"),
+        ("1", "pair(@)"),
+        ("1", "Box((@, @))"),
+        ("[1]", "[@, @]"),
+    ] {
+        let body = format!(
+            "fn main() {{\n{}
+                var a = [x299]; a.append(1);
+                const b = [x299, 1];
+                var m = []; m.append(x299);
+                const t = (x299, 1).0;
+                const q = x299 + 1;
+                const r: int = x299;
+                const again = Box(pair(x299));
+            }}",
+            chain(300, first, step)
+        );
+        let error = compile_error(&body);
+        assert!(error.contains("error[E4003]: inferred type"), "{error}");
+        assert!(!error.contains("error[E200"), "{step}: {error}");
+    }
+}
+
+#[test]
+fn other_type_errors_are_still_reported_beside_a_rejected_type() {
+    let body = format!(
+        "fn main() {{ const wrong: str = 1;\n{} const late: str = 2; }}",
+        chain(40, "1", "(@, @)")
+    );
+    let error = compile_error(&body);
+    assert!(error.contains("`wrong` declared as str"), "{error}");
+    assert!(error.contains("`late` declared as str"), "{error}");
+}

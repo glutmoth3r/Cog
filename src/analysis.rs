@@ -2263,6 +2263,7 @@ fn check_pass<'a>(
         c.diagnostics
             .extend(crate::mutability::check(program, &c.access_facts));
     }
+    drop_inference_after_rejected_type(&mut c.diagnostics);
     name_nominal_types(program, names, &mut c.diagnostics);
     let deferred_effects = (effects == Effects::Defer).then_some(c.access_facts);
     CheckResult {
@@ -2283,6 +2284,22 @@ fn check_pass<'a>(
         dynamic_globals: c.dynamic_globals,
         globals_widened,
     }
+}
+
+fn is_rejected_inferred_type(diagnostic: &Diagnostic) -> bool {
+    diagnostic.code == "E4003" && diagnostic.message.contains("inferred type")
+}
+
+/// A rejected type is unknown from then on, so the later places which infer from
+/// it fail only because of that report.
+fn drop_inference_after_rejected_type(diagnostics: &mut Vec<Diagnostic>) {
+    let Some(first) = diagnostics.iter().position(is_rejected_inferred_type) else {
+        return;
+    };
+    let later = diagnostics.split_off(first + 1);
+    diagnostics.extend(later.into_iter().filter(|diagnostic| {
+        diagnostic.code != "E2001" || !diagnostic.message.starts_with("cannot infer ")
+    }));
 }
 
 /// Spells the structs and enums printed by `Type::display` with their source
@@ -2903,7 +2920,10 @@ impl<'a> Checker<'a> {
     /// bounds on inferred types.
     fn bounded_type(&mut self, ty: Type, span: Option<&SourceSpan>) -> Type {
         match self.type_budget.charge(&ty) {
-            Ok(()) => ty,
+            // A type built around a rejected one is rejected as a whole, so
+            // that later uses of it are not reported as mismatches.
+            Ok(true) if self.rejected_inferred_type() => Type::Poison,
+            Ok(_) => ty,
             Err(excess) => {
                 self.report_excess(excess, span);
                 Type::Poison
@@ -2911,11 +2931,13 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn rejected_inferred_type(&self) -> bool {
+        self.diagnostics.iter().any(is_rejected_inferred_type)
+    }
+
     fn report_excess(&mut self, excess: Excess, span: Option<&SourceSpan>) {
         // One report is enough: every later use of such a type repeats it.
-        if self.diagnostics.iter().any(|diagnostic| {
-            diagnostic.code == "E4003" && diagnostic.message.contains("inferred type")
-        }) {
+        if self.rejected_inferred_type() {
             return;
         }
         let help = match excess {

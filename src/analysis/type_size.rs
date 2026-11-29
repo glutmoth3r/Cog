@@ -46,21 +46,23 @@ impl TypeBudget {
     }
 
     /// Accounts for one more use of a type, walking no more of it than the
-    /// limit of one type.
-    pub(super) fn charge(&mut self, ty: &Type) -> Result<(), Excess> {
+    /// limit of one type. The result tells whether any part of it is unknown
+    /// because of an earlier diagnostic.
+    pub(super) fn charge(&mut self, ty: &Type) -> Result<bool, Excess> {
         let mut parts = 0;
-        measure(ty, 1, &mut parts)?;
+        let mut poisoned = false;
+        measure(ty, 1, &mut parts, &mut poisoned)?;
         if parts > SMALL_TYPE_PARTS {
             self.large_parts = self.large_parts.saturating_add(parts);
             if self.large_parts > MAX_LARGE_TYPE_PARTS {
                 return Err(Excess::Total);
             }
         }
-        Ok(())
+        Ok(poisoned)
     }
 }
 
-fn measure(ty: &Type, depth: usize, parts: &mut usize) -> Result<(), Excess> {
+fn measure(ty: &Type, depth: usize, parts: &mut usize, poisoned: &mut bool) -> Result<(), Excess> {
     if depth > MAX_TYPE_DEPTH {
         return Err(Excess::Depth);
     }
@@ -75,15 +77,15 @@ fn measure(ty: &Type, depth: usize, parts: &mut usize) -> Result<(), Excess> {
     }
     match ty {
         Type::Nullable(inner) | Type::Array(inner) | Type::Task(inner) => {
-            measure(inner, depth + 1, parts)
+            measure(inner, depth + 1, parts, poisoned)
         }
         Type::Tuple(items) | Type::Struct(_, _, items) => items
             .iter()
-            .try_for_each(|item| measure(item, depth + 1, parts)),
+            .try_for_each(|item| measure(item, depth + 1, parts, poisoned)),
         Type::Function(parameters, result) => parameters
             .iter()
             .chain(std::iter::once(&**result))
-            .try_for_each(|item| measure(item, depth + 1, parts)),
+            .try_for_each(|item| measure(item, depth + 1, parts, poisoned)),
         Type::Primitive(..)
         | Type::Nil
         | Type::Never
@@ -96,7 +98,10 @@ fn measure(ty: &Type, depth: usize, parts: &mut usize) -> Result<(), Excess> {
         | Type::Named(_)
         | Type::Generic(_)
         | Type::Dynamic
-        | Type::ErrorValue
-        | Type::Poison => Ok(()),
+        | Type::ErrorValue => Ok(()),
+        Type::Poison => {
+            *poisoned = true;
+            Ok(())
+        }
     }
 }

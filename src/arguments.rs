@@ -1,6 +1,9 @@
 //! Shared semantic argument binding for functions and constructors.
 use crate::ast::{CallArgument, StructField};
 
+/// Errors reported for single arguments of one call; the rest are counted.
+const MAX_ARGUMENT_ERRORS: usize = 10;
+
 pub(crate) struct BindingError {
     pub argument: Option<usize>,
     pub message: String,
@@ -54,6 +57,13 @@ pub(crate) fn bind(name: &str, fields: &[StructField], args: &[CallArgument]) ->
                 ),
             });
         }
+    }
+    if let Some(rest) = result.errors.len().checked_sub(MAX_ARGUMENT_ERRORS + 1) {
+        result.errors.truncate(MAX_ARGUMENT_ERRORS);
+        result.errors.push(BindingError {
+            argument: None,
+            message: format!("{} more argument errors for `{name}`", rest + 1),
+        });
     }
     for (index, field) in fields.iter().enumerate() {
         if result.by_parameter[index].is_none() && field.default.is_none() {

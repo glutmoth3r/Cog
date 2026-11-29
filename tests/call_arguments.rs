@@ -398,6 +398,25 @@ fn constructor_calls_and_block_boundaries_do_not_depend_on_identifier_case() {
 }
 
 #[test]
+fn a_huge_excess_argument_list_has_a_bounded_report() {
+    let positional = vec!["1"; 500].join(", ");
+    let repeated = vec!["a: 1"; 500].join(", ");
+    for body in [
+        format!("fn f() {{}} fn main() {{ f({positional}); }}"),
+        format!("struct S {{ a: int = 1 }} fn main() {{ S({positional}); }}"),
+        format!("fn f(a: int) {{}} fn main() {{ f({repeated}); }}"),
+    ] {
+        let error = project::compile_source("arguments.cog", &body).expect_err("excess arguments");
+        assert_eq!(error.matches("error[E1005]").count(), 11, "{error}");
+        assert!(error.contains("more argument errors for `"), "{error}");
+    }
+    let few = project::compile_source("arguments.cog", "fn f() {} fn main() { f(1, 2); }")
+        .expect_err("excess arguments");
+    assert_eq!(few.matches("error[E1005]").count(), 2, "{few}");
+    assert!(!few.contains("more argument errors"), "{few}");
+}
+
+#[test]
 fn brace_constructor_syntax_is_rejected_for_all_identifier_cases() {
     for name in ["Point", "point"] {
         let source =
