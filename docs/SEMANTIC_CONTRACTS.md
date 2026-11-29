@@ -191,6 +191,15 @@ array and tuple type contracts.
   reaches the lexical handler or the caller, as for an ordinary call.
 - Mutation analysis applies the effects of the selected methods and makes the
   result alias whatever they return. `Clone` alone never proves a fresh result.
+- Mutation analysis gives each container position of a copy its own object, also
+  across function summaries. Positions of one type share an object when their
+  sources may be the same container: they reach one path, or each may reach an
+  object not allocated in the analyzed body (a parameter, a global, or a closure
+  parameter or capture). A source that is the result of an indirect call, a
+  registered native call or `await` may be any container of its type.
+  A derived `clone` is analyzed again on the receiver of a call, up to two derived
+  structs deep; otherwise its summary assumes sharing between fields of one type.
+  A copy with more than 32 positions holding references is one object.
 - Recursion through implementations or derived structs is ordinary recursion,
   bounded by the call frame limit.
 - VM, JIT, and native AOT run the same bytecode. The traversal is a compiler-private

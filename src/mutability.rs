@@ -6,6 +6,21 @@ use crate::diagnostic::{Diagnostic, SourceSpan};
 use crate::runtime::clone::CloneShape;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+/// Read-only origins of results that may be any object, including one the
+/// analyzed body allocated and passed or captured.
+const INDIRECT_RESULT: &str = "indirect call result";
+const NATIVE_RESULT: &str = "native call result";
+const AWAIT_RESULT: &str = "await result";
+
+/// Positions of one composed clone kept apart. A larger copy is a single
+/// abstract object, which keeps summaries of deeply nested types small.
+const MAX_DISTINCT_POSITIONS: usize = 32;
+
+/// Derived `clone` methods analyzed in place, one inside another: the receiver
+/// and its derived parts. Deeper parts use their summaries, which assume that
+/// fields of one type may share containers.
+const MAX_INLINED_DERIVES: usize = 2;
+
 // Nested defaults recurse through checking and code generation.
 const MAX_DEFAULT_DEPTH: usize = 64;
 // An exit inside a cleanup repeats the older cleanups, so every further level
@@ -59,12 +74,33 @@ pub(crate) struct Facts {
     pub indirect_signatures: HashMap<usize, crate::analysis::Type>,
 }
 
+/// An expression and one position of its result. Most expressions have the one
+/// position 0; a composed clone numbers its containers and `Clone` calls.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct Site {
+    expr: usize,
+    position: usize,
+}
+impl Site {
+    fn of(expr: &Expr) -> Self {
+        Self {
+            expr: expr_id(expr),
+            position: 0,
+        }
+    }
+}
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Root {
     Parameter(usize),
     Global(String),
-    Fresh(usize, usize),
+    /// An allocation, and the call through which a summary delivered it.
+    Fresh(Site, Site),
     Function(String),
+}
+impl Root {
+    fn fresh(expr: usize) -> Self {
+        Self::Fresh(Site { expr, position: 0 }, Site::default())
+    }
 }
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Key {
@@ -314,6 +350,80 @@ impl Local {
         ))
     }
 }
+/// One composed clone being analyzed.
+struct Copying<'p> {
+    plan: &'p ClonePlan,
+    /// The expression allocating the containers, and the call delivering them.
+    origin: usize,
+    site: Site,
+    /// The last position numbered, in traversal order.
+    position: usize,
+    /// For each position, the position whose container stands for it.
+    shared: Vec<usize>,
+}
+/// Numbers a position of a derived method analyzed for a position of an outer
+/// copy; `outer` is 0 elsewhere. A collision only merges two abstract objects.
+fn nested_position(outer: usize, position: usize) -> usize {
+    outer.wrapping_mul(1009).wrapping_add(position)
+}
+/// Whether a part is copied by one `Clone` implementation, with no container.
+fn contains_only_a_call(shape: &CloneShape) -> bool {
+    match shape {
+        CloneShape::Nullable(inner) => contains_only_a_call(inner),
+        shape => matches!(shape, CloneShape::Leaf(_)),
+    }
+}
+/// The containers and `Clone` calls of a copy that may hold references.
+/// Containers of scalars alone are not counted.
+fn position_count(shape: &CloneShape) -> usize {
+    if !shape.is_composed() {
+        return 0;
+    }
+    match shape {
+        CloneShape::Scalar => 0,
+        CloneShape::Nullable(inner) => position_count(inner),
+        CloneShape::Leaf(_) => 1,
+        CloneShape::Array(element) => 1 + position_count(element),
+        CloneShape::Tuple(items) => 1 + items.iter().map(position_count).sum::<usize>(),
+        CloneShape::Fields(fields) => {
+            1 + fields
+                .iter()
+                .map(|(_, field)| position_count(field))
+                .sum::<usize>()
+        }
+    }
+}
+/// Whether a reference comes from a result that may be any object.
+fn may_be_any_object(reference: &Reference) -> bool {
+    [INDIRECT_RESULT, NATIVE_RESULT, AWAIT_RESULT]
+        .iter()
+        .any(|origin| reference.readonly.contains(*origin))
+}
+/// The shape of a position's type, which nil does not change.
+fn without_nil(shape: &CloneShape) -> CloneShape {
+    match shape {
+        CloneShape::Nullable(inner) => without_nil(inner),
+        CloneShape::Array(element) => CloneShape::Array(Box::new(without_nil(element))),
+        CloneShape::Tuple(items) => CloneShape::Tuple(items.iter().map(without_nil).collect()),
+        CloneShape::Fields(fields) => CloneShape::Fields(
+            fields
+                .iter()
+                .map(|(name, field)| (name.clone(), without_nil(field)))
+                .collect(),
+        ),
+        CloneShape::Scalar | CloneShape::Leaf(_) => shape.clone(),
+    }
+}
+/// An object a source of a composed clone may be.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Identity<'p> {
+    /// What this path holds. An allocation made here is its own empty path.
+    Path(&'p Path),
+    /// Any object this body did not see being allocated.
+    External,
+    /// A value the analysis does not track.
+    Untracked,
+}
 struct Loop<'a> {
     cleanup: usize,
     breaks: Vec<State<'a>>,
@@ -353,9 +463,14 @@ struct Pass<'a> {
     emit: bool,
     location: Option<SourceSpan>,
     persistent: BTreeSet<Root>,
+    /// Roots for objects a closure body may reach under two names: its
+    /// parameters, and while analyzing it, what it captured.
+    opaque: BTreeSet<Root>,
     observations: Vec<State<'a>>,
     generic_mutating_methods: HashMap<String, BTreeSet<String>>,
     generic_template: bool,
+    /// Derived `clone` methods currently analyzed in place of their summaries.
+    inlined_derives: Vec<String>,
     // Summaries read by this pass, used to skip unchanged fixed-point work.
     dependencies: BTreeSet<String>,
     // Defaults being expanded into the current call, and all expansions so far.
@@ -567,9 +682,11 @@ impl<'a> Pass<'a> {
             emit,
             location: None,
             persistent: BTreeSet::new(),
+            opaque: BTreeSet::new(),
             observations: vec![],
             generic_mutating_methods: HashMap::new(),
             generic_template: false,
+            inlined_derives: Vec::new(),
             dependencies: BTreeSet::new(),
             expanding: Vec::new(),
             expansions: 0,
@@ -1386,7 +1503,7 @@ impl<'a> Pass<'a> {
         if matches!(stmt.node(), Stmt::CompoundAssign { op: BinOp::Add, .. })
             && (!left.refs.is_empty() || !right.refs.is_empty())
         {
-            let result = self.allocate(Root::Fresh(stmt_id(stmt), 0));
+            let result = self.allocate(Root::fresh(stmt_id(stmt)));
             let mut children = self.project(&left, &Key::AnyIndex);
             children.union(&self.project(&right, &Key::AnyIndex));
             self.store(&result, Key::AnyIndex, children, false);
@@ -1671,9 +1788,22 @@ impl<'a> Pass<'a> {
                     .shared = true;
             }
         }
+        // A caller of the closure may pass it any object the closure captured.
+        let mut captured_roots = Vec::new();
+        for capture in captures {
+            let id = capture as *const ClosureCapture as usize;
+            let value = self.state.bindings[&id].value.clone();
+            for reference in self.project(&value, &Key::Descendant).refs {
+                if self.opaque.insert(reference.path.root.clone()) {
+                    captured_roots.push(reference.path.root);
+                }
+            }
+        }
         for parameter in params {
             let value = if parameter.ty.as_ref().is_none_or(annotation_may_reference) {
-                Access::root(Root::Fresh(parameter as *const Param as usize, 0))
+                let root = Root::fresh(parameter as *const Param as usize);
+                self.opaque.insert(root.clone());
+                Access::root(root)
             } else {
                 Access::default()
             };
@@ -1686,6 +1816,9 @@ impl<'a> Pass<'a> {
         }
         self.observations.push(self.state.clone());
         self.block(body);
+        for root in captured_roots {
+            self.opaque.remove(&root);
+        }
         let mut closure_state = self.observations.pop().unwrap();
         closure_state.join(&self.state);
         for (path, value) in &self.summary.heap {
@@ -1800,7 +1933,7 @@ impl<'a> Pass<'a> {
                     |name| Access::root(Root::Function(name.clone())),
                 ),
             Expr::Array(items) | Expr::Tuple(items) => {
-                let result = self.allocate(Root::Fresh(expr_id(expr), 0));
+                let result = self.allocate(Root::fresh(expr_id(expr)));
                 for (i, item) in items.iter().enumerate() {
                     let value = self.expr(item);
                     self.store(&result, Key::Index(i as i64), value, true);
@@ -1828,10 +1961,10 @@ impl<'a> Pass<'a> {
                     }
                 }
                 self.closure_body(captures, params, body, captured_values);
-                self.allocate(Root::Fresh(expr_id(expr), 0))
+                self.allocate(Root::fresh(expr_id(expr)))
             }
             Expr::Record(fields) => {
-                let result = self.allocate(Root::Fresh(expr_id(expr), 0));
+                let result = self.allocate(Root::fresh(expr_id(expr)));
                 for (name, expr) in fields {
                     let value = self.expr(expr);
                     self.store(&result, Key::Field(name.clone()), value, true);
@@ -1858,7 +1991,7 @@ impl<'a> Pass<'a> {
                     // Array addition allocates a new outer container, retaining
                     // capabilities of reference-like elements.
                     BinOp::Add => {
-                        let result = self.allocate(Root::Fresh(expr_id(expr), 0));
+                        let result = self.allocate(Root::fresh(expr_id(expr)));
                         let mut children = self.project(&a, &Key::AnyIndex);
                         children.union(&self.project(&b, &Key::AnyIndex));
                         self.store(&result, Key::AnyIndex, children, false);
@@ -1874,11 +2007,11 @@ impl<'a> Pass<'a> {
                     arguments.push(self.expr(arg));
                 }
                 if self.facts.structural_clones.contains(&expr_id(expr)) {
-                    return self.allocate(Root::Fresh(expr_id(expr), 0));
+                    return self.allocate(Root::fresh(expr_id(expr)));
                 }
                 let facts = self.facts;
                 if let Some(plan) = facts.clone_plans.get(&expr_id(expr)) {
-                    return self.composed_clone(expr, plan, &plan.shape, &value, &mut 0);
+                    return self.composed_clone(expr, plan, expr_id(expr), Site::default(), &value);
                 }
                 let inferred_generic_mutation = self.generic_template
                     && matches!(receiver.node(), Expr::Ident(name)
@@ -1950,7 +2083,7 @@ impl<'a> Pass<'a> {
                     self.mutate(&value, receiver);
                 }
                 match method.as_str() {
-                    "empty_like" => self.allocate(Root::Fresh(expr_id(expr), 0)),
+                    "empty_like" => self.allocate(Root::fresh(expr_id(expr))),
                     "append" | "prepend" => {
                         self.mutate(&value, receiver);
                         if let Some(item) = arguments.first() {
@@ -2093,8 +2226,8 @@ impl<'a> Pass<'a> {
             Expr::Unary(UnOp::Await, value) => {
                 self.expr(value);
                 if self.kind(expr) == ValueKind::Reference {
-                    self.allocate(Root::Fresh(expr_id(expr), 0))
-                        .readonly("await result")
+                    self.allocate(Root::fresh(expr_id(expr)))
+                        .readonly(AWAIT_RESULT)
                 } else {
                     Access::default()
                 }
@@ -2112,11 +2245,11 @@ impl<'a> Pass<'a> {
             | Expr::Bool(_)
             | Expr::Nil
             | Expr::TypeLiteral(_) => Access::default(),
-            Expr::Bytes(_) => self.allocate(Root::Fresh(expr_id(expr), 0)),
+            Expr::Bytes(_) => self.allocate(Root::fresh(expr_id(expr))),
             Expr::Apply(callee, arguments) => {
                 let callable = self.expr(callee);
                 let mut result = if self.kind(expr) == ValueKind::Reference {
-                    Access::root(Root::Fresh(expr_id(expr), 0)).readonly("indirect call result")
+                    Access::root(Root::fresh(expr_id(expr))).readonly(INDIRECT_RESULT)
                 } else {
                     Access::default()
                 };
@@ -2169,7 +2302,7 @@ impl<'a> Pass<'a> {
             Expr::Located(..) => unreachable!("node() removes source-location wrappers"),
         }
     }
-    fn substitute(&self, path: &Path, args: &[Access], site: usize) -> Access {
+    fn substitute(&self, path: &Path, args: &[Access], site: Site) -> Access {
         let mut result = match &path.root {
             Root::Parameter(i) => args.get(*i).cloned().unwrap_or_default(),
             Root::Global(name) => self.state.globals.get(name).map_or_else(
@@ -2193,7 +2326,7 @@ impl<'a> Pass<'a> {
         }
         result
     }
-    fn substitute_access(&self, value: &Access, args: &[Access], site: usize) -> Access {
+    fn substitute_access(&self, value: &Access, args: &[Access], site: Site) -> Access {
         let mut result = Access::default();
         // Capability variants of one path are adjacent; substitute it once.
         let mut cached: Option<(&Path, Access)> = None;
@@ -2213,7 +2346,7 @@ impl<'a> Pass<'a> {
         }
         result
     }
-    fn apply_heap(&mut self, summary: &Summary, args: &[Access], site: usize) {
+    fn apply_heap(&mut self, summary: &Summary, args: &[Access], site: Site) {
         for (path, value) in &summary.heap {
             let Some((key, parents)) = path.keys.split_last() else {
                 continue;
@@ -2287,7 +2420,7 @@ impl<'a> Pass<'a> {
             }
         }
         if self.declarations.constructors.contains_key(&name) {
-            let result = self.allocate(Root::Fresh(expr_id(expr), 0));
+            let result = self.allocate(Root::fresh(expr_id(expr)));
             for (i, (field, value)) in fields.unwrap().iter().zip(args).enumerate() {
                 // A field declared with a scalar type cannot hold a reference,
                 // even where a generic template body has no type facts.
@@ -2315,9 +2448,9 @@ impl<'a> Pass<'a> {
             if name == "fmt::write" {
                 return args.first().cloned().unwrap_or_default();
             }
-            let result = self.allocate(Root::Fresh(expr_id(expr), 0));
+            let result = self.allocate(Root::fresh(expr_id(expr)));
             return if import.is_registered() {
-                result.readonly("native call result")
+                result.readonly(NATIVE_RESULT)
             } else {
                 result
             };
@@ -2332,17 +2465,197 @@ impl<'a> Pass<'a> {
         Access::default()
     }
 
-    /// The result of a composed clone: fresh containers whose positions hold
-    /// what the selected `clone` methods return for the values at those
-    /// positions. A method may return its receiver, so the result is only as
-    /// independent as its callees make it. `node` numbers the containers.
+    /// The body and plan of a derived `clone` to analyze again at a call, so
+    /// that which fields share a copy follows from what that receiver holds.
+    fn derived_plan(&self, name: &str) -> Option<(usize, &'a ClonePlan)> {
+        let (body, plan) = self.derive(name)?;
+        // A large copy is one abstract object wherever it is analyzed.
+        (position_count(&plan.shape) <= MAX_DISTINCT_POSITIONS
+            && self.copies_containers(plan, MAX_INLINED_DERIVES))
+        .then_some((body, plan))
+    }
+
+    /// The body and plan of a derived `clone`.
+    fn derive(&self, name: &str) -> Option<(usize, &'a ClonePlan)> {
+        let facts = self.facts;
+        let declarations = self.declarations;
+        let body = declarations.functions.get(name)?.body.tail.as_deref()?;
+        if !matches!(body.node(), Expr::MethodCall(_, called, _) if called == DERIVE_CLONE_METHOD) {
+            return None;
+        }
+        Some((expr_id(body), facts.clone_plans.get(&expr_id(body))?))
+    }
+
+    /// Whether a derived copy, or one nested in it up to `depth`, makes a
+    /// container that may hold references. Only those can share.
+    fn copies_containers(&self, plan: &ClonePlan, depth: usize) -> bool {
+        let CloneShape::Fields(fields) = &plan.shape else {
+            return false;
+        };
+        if fields
+            .iter()
+            .any(|(_, field)| position_count(field) > usize::from(contains_only_a_call(field)))
+        {
+            return true;
+        }
+        depth > 1
+            && plan.leaves.iter().any(|leaf| {
+                self.derive(leaf.callee())
+                    .is_some_and(|(_, plan)| self.copies_containers(plan, depth - 1))
+            })
+    }
+
+    /// The result of a composed clone of `source`: fresh containers whose
+    /// positions hold what the selected `clone` methods return for the values at
+    /// those positions. A method may return its receiver, so the result is only
+    /// as independent as its callees make it. The containers are allocated by
+    /// `origin` and delivered through `site`.
     fn composed_clone(
         &mut self,
         expr: &Expr,
         plan: &ClonePlan,
+        origin: usize,
+        site: Site,
+        source: &Access,
+    ) -> Access {
+        let mut copy = Copying {
+            plan,
+            origin,
+            site,
+            position: 0,
+            shared: self.shared_positions(&plan.shape, source),
+        };
+        self.copy_position(expr, &mut copy, &plan.shape, source)
+    }
+
+    /// For each position of a copy, the position whose container stands for it.
+    /// One traversal copies a container once however often it reaches it, so
+    /// positions of one type whose sources may be the same object share a copy.
+    fn shared_positions(&self, shape: &CloneShape, source: &Access) -> Vec<usize> {
+        // Position 0 is the expression itself.
+        let mut positions = vec![None];
+        self.collect_positions(shape, source, &mut positions);
+        if position_count(shape) > MAX_DISTINCT_POSITIONS {
+            return vec![0; positions.len()];
+        }
+        fn find(parents: &mut [usize], mut position: usize) -> usize {
+            while parents[position] != position {
+                parents[position] = parents[parents[position]];
+                position = parents[position];
+            }
+            position
+        }
+        let mut parents: Vec<_> = (0..positions.len()).collect();
+        // The first position of a type found holding each identity.
+        let mut holders: BTreeMap<(&str, Identity), usize> = BTreeMap::new();
+        let containers = || {
+            positions
+                .iter()
+                .enumerate()
+                .filter_map(|(position, entry)| Some((position, entry.as_ref()?)))
+        };
+        for (position, (ty, access)) in containers() {
+            // An unknown object may be the source of any position of its type.
+            if access.refs.iter().any(may_be_any_object) {
+                for (other, _) in containers().filter(|(_, (other, _))| other == ty) {
+                    let first = find(&mut parents, other);
+                    let second = find(&mut parents, position);
+                    parents[first.max(second)] = first.min(second);
+                }
+            }
+            let mut identities = Vec::new();
+            for reference in &access.refs {
+                if matches!(reference.path.root, Root::Function(_)) {
+                    continue;
+                }
+                identities.push(Identity::Path(&reference.path));
+                if self.may_be_external(reference) {
+                    identities.push(Identity::External);
+                }
+            }
+            if identities.is_empty() {
+                identities.push(Identity::Untracked);
+            }
+            for identity in identities {
+                let holder = *holders.entry((ty, identity)).or_insert(position);
+                let first = find(&mut parents, holder);
+                let second = find(&mut parents, position);
+                parents[first.max(second)] = first.min(second);
+            }
+        }
+        (0..positions.len())
+            .map(|position| find(&mut parents, position))
+            .collect()
+    }
+
+    /// Whether a reference may reach an object that another such reference also
+    /// reaches under a different name: one from outside this body.
+    fn may_be_external(&self, reference: &Reference) -> bool {
+        match &reference.path.root {
+            Root::Parameter(_) | Root::Global(_) => true,
+            root => self.persistent.contains(root) || self.opaque.contains(root),
+        }
+    }
+
+    /// Lists the positions of a copy in the order `copy_position` numbers them,
+    /// with the type and source of each container that may hold references.
+    fn collect_positions(
+        &self,
         shape: &CloneShape,
         source: &Access,
-        node: &mut usize,
+        positions: &mut Vec<Option<(String, Access)>>,
+    ) {
+        // Containers of scalars cannot pass references between positions, so
+        // one abstract object stands for all of them.
+        let container = |positions: &mut Vec<_>| {
+            positions.push(Some(if shape.is_composed() {
+                (without_nil(shape).encode(), source.clone())
+            } else {
+                (String::new(), Access::default())
+            }));
+        };
+        match shape {
+            CloneShape::Scalar => {}
+            CloneShape::Nullable(inner) => self.collect_positions(inner, source, positions),
+            CloneShape::Leaf(_) => positions.push(None),
+            CloneShape::Array(element) => {
+                container(positions);
+                let item = self.project(source, &Key::AnyIndex);
+                self.collect_positions(element, &item, positions);
+            }
+            CloneShape::Tuple(items) => {
+                container(positions);
+                for (index, item) in items.iter().enumerate() {
+                    let source = self.project(source, &Key::Index(index as i64));
+                    self.collect_positions(item, &source, positions);
+                }
+            }
+            CloneShape::Fields(fields) => {
+                container(positions);
+                for (name, field) in fields {
+                    let source = self.project(source, &Key::Field(name.clone()));
+                    self.collect_positions(field, &source, positions);
+                }
+            }
+        }
+    }
+
+    /// The container standing for the next position of a copy.
+    fn copied_container(&mut self, copy: &mut Copying<'_>) -> Access {
+        copy.position += 1;
+        let allocation = Site {
+            expr: copy.origin,
+            position: nested_position(copy.site.position, copy.shared[copy.position]),
+        };
+        self.allocate(Root::Fresh(allocation, copy.site))
+    }
+
+    fn copy_position(
+        &mut self,
+        expr: &Expr,
+        copy: &mut Copying<'_>,
+        shape: &CloneShape,
+        source: &Access,
     ) -> Access {
         match shape {
             CloneShape::Scalar => Access::default(),
@@ -2350,17 +2663,16 @@ impl<'a> Pass<'a> {
             CloneShape::Nullable(inner) => self.branches(
                 None,
                 |_| Access::default(),
-                |pass| pass.composed_clone(expr, plan, inner, source, node),
+                |pass| pass.copy_position(expr, copy, inner, source),
             ),
             CloneShape::Array(element) => {
-                *node += 1;
-                let result = self.allocate(Root::Fresh(expr_id(expr), *node));
+                let result = self.copied_container(copy);
                 let item = self.project(source, &Key::AnyIndex);
                 // The array may be empty or hold any number of values.
                 let value = self.branches(
                     None,
                     |_| Access::default(),
-                    |pass| pass.composed_clone(expr, plan, element, &item, node),
+                    |pass| pass.copy_position(expr, copy, element, &item),
                 );
                 let repeated = self.project(&value, &Key::Descendant);
                 self.state
@@ -2370,30 +2682,34 @@ impl<'a> Pass<'a> {
                 result
             }
             CloneShape::Tuple(items) => {
-                *node += 1;
-                let result = self.allocate(Root::Fresh(expr_id(expr), *node));
+                let result = self.copied_container(copy);
                 for (index, item) in items.iter().enumerate() {
                     let key = Key::Index(index as i64);
                     let source = self.project(source, &key);
-                    let value = self.composed_clone(expr, plan, item, &source, node);
+                    let value = self.copy_position(expr, copy, item, &source);
                     self.store(&result, key, value, true);
                 }
                 result
             }
             CloneShape::Fields(fields) => {
-                *node += 1;
-                let result = self.allocate(Root::Fresh(expr_id(expr), *node));
+                let result = self.copied_container(copy);
                 for (index, (name, field)) in fields.iter().enumerate() {
                     let key = Key::Field(name.clone());
                     let source = self.project(source, &key);
-                    let value = self.composed_clone(expr, plan, field, &source, node);
+                    let value = self.copy_position(expr, copy, field, &source);
                     self.store(&result, key, value.clone(), true);
                     self.store(&result, Key::Index(index as i64), value, true);
                 }
                 result
             }
             CloneShape::Leaf(index) => {
-                let leaf = &plan.leaves[*index];
+                copy.position += 1;
+                // What each position receives is kept apart.
+                let site = Site {
+                    expr: expr_id(expr),
+                    position: nested_position(copy.site.position, copy.position),
+                };
+                let leaf = &copy.plan.leaves[*index];
                 let instance = leaf
                     .instance
                     .as_deref()
@@ -2409,7 +2725,7 @@ impl<'a> Pass<'a> {
                     return Access::default();
                 };
                 let mut result =
-                    self.apply_call_summary(expr, name, summary, std::slice::from_ref(source));
+                    self.apply_call_at(expr, site, name, summary, std::slice::from_ref(source));
                 if pending {
                     self.add_pending_result(expr, &mut result);
                 }
@@ -2448,7 +2764,7 @@ impl<'a> Pass<'a> {
     /// reported as an unmutated `var`. Aliases to read-only arguments remain in
     /// the result and are still rejected.
     fn add_pending_result(&mut self, expr: &Expr, result: &mut Access) {
-        let fresh = self.allocate(Root::Fresh(expr_id(expr), 0));
+        let fresh = self.allocate(Root::fresh(expr_id(expr)));
         result.union(&fresh);
     }
 
@@ -2459,6 +2775,28 @@ impl<'a> Pass<'a> {
         summary: &Summary,
         args: &[Access],
     ) -> Access {
+        self.apply_call_at(expr, Site::of(expr), name, summary, args)
+    }
+
+    /// Applies a call's effects, naming the objects it allocates after `site`.
+    fn apply_call_at(
+        &mut self,
+        expr: &Expr,
+        site: Site,
+        name: &str,
+        summary: &Summary,
+        args: &[Access],
+    ) -> Access {
+        if let [receiver] = args
+            && self.inlined_derives.len() < MAX_INLINED_DERIVES
+            && !self.inlined_derives.iter().any(|active| active == name)
+            && let Some((body, plan)) = self.derived_plan(name)
+        {
+            self.inlined_derives.push(name.to_owned());
+            let result = self.composed_clone(expr, plan, body, site, receiver);
+            self.inlined_derives.pop();
+            return result;
+        }
         let asynchronous = self
             .declarations
             .functions
@@ -2477,7 +2815,7 @@ impl<'a> Pass<'a> {
                                 keys: vec![],
                             },
                             args,
-                            expr_id(expr),
+                            site,
                         );
                         access.union(&Access::root(Root::Global(name.clone())));
                         Some(access)
@@ -2493,7 +2831,7 @@ impl<'a> Pass<'a> {
                         keys: vec![],
                     },
                     args,
-                    expr_id(expr),
+                    site,
                 );
                 access.union(&Access::root(root));
                 mutations.push(access);
@@ -2502,15 +2840,20 @@ impl<'a> Pass<'a> {
         } else {
             Vec::new()
         };
-        let result = self.apply_summary(expr, summary, args);
+        let result = self.apply_summary(expr, site, summary, args);
         for access in deferred_mutations {
             self.defer_mutations(&access);
         }
         result
     }
 
-    fn apply_summary(&mut self, expr: &Expr, summary: &Summary, args: &[Access]) -> Access {
-        let site = expr_id(expr);
+    fn apply_summary(
+        &mut self,
+        expr: &Expr,
+        site: Site,
+        summary: &Summary,
+        args: &[Access],
+    ) -> Access {
         for root in &summary.allocations {
             if let Root::Fresh(id, _) = root {
                 self.allocate(Root::Fresh(*id, site));

@@ -913,3 +913,168 @@ fn compile_time_code_does_not_run_clone_implementations() {
         &["clone()"],
     );
 }
+
+/// Types whose clones make every part independent of its source.
+const INDEPENDENT: &str = r#"
+    use io;
+    use clone::Clone;
+    struct Q { x: int }
+    extend Q with Clone { fn clone(self) -> Q { Q(self.x) } }
+    struct R { x: int }
+    extend R with Clone { fn clone(self) -> R { R(self.x) } }
+    struct Two { a: Q[], b: Q[] }
+    extend Two with Clone;
+    struct One { items: Q[] }
+    extend One with Clone;
+    struct Outer { inner: Two, rows: Q[][] }
+    extend Outer with Clone;
+    struct Stack[T: type] { items: T[], spare: T[] }
+    extend[T: type + Clone] Stack[T] with Clone;
+"#;
+
+#[test]
+fn writes_to_one_part_of_a_composed_copy_do_not_reach_its_other_parts() {
+    // Every body stores the read-only `ro` in one part of a copy and writes
+    // another part, or the container holding it.
+    for body in [
+        "var c = [[Q(0)]].clone(); c[0][0] = ro;",
+        "var c = [[Q(0)]].clone(); var row = c[0]; row[0] = ro;",
+        "var c = [[Q(0)]].clone(); c[0].append(ro);",
+        "const source = [[Q(0)]]; var c = source.clone(); c[0][0] = ro; c[0][0] = Q(1);",
+        "var c = [[Q(0)]].clone(); c[0][0] = ro; var z = [R(5)]; z[0].x = 99;",
+        "var c = [[[Q(0)]]].clone(); c[0][0][0] = ro;",
+        "var c = ([Q(0)], [Q(0)]).clone(); c.0[0] = ro; c.1[0].x = 99;",
+        "var c = ([Q(0)], [R(0)]).clone(); c.0[0] = ro; c.1[0].x = 99;",
+        "var c = ([[Q(0)]], [Q(0)]).clone(); c.0[0][0] = ro; c.1[0].x = 99;",
+        "var c = [([Q(0)], [Q(0)])].clone(); c[0].0[0] = ro; c[0].1[0].x = 99;",
+        "var c = Two([Q(0)], [Q(0)]).clone(); c.a[0] = ro; c.b[0].x = 99;",
+        "const source = Two([Q(0)], [Q(0)]); var c = source.clone(); c.a.append(ro); c.b[0].x = 99;",
+        "var c = [One([Q(0)])].clone(); c[0].items[0] = ro;",
+        "var c = (One([Q(0)]), One([Q(0)])).clone(); c.0.items[0] = ro; c.1.items[0].x = 99;",
+        "var c = (Two([Q(0)], [Q(0)]), [Q(0)]).clone(); c.0.a[0] = ro; c.0.b[0].x = 99; c.1[0].x = 98;",
+        "var c = Outer(Two([Q(0)], [Q(0)]), [[Q(0)]]).clone(); c.inner.a[0] = ro; \
+         c.inner.b[0].x = 99; c.rows[0][0].x = 98;",
+        "var c = Stack([Q(0)], [Q(0)]).clone(); c.items[0] = ro; c.spare[0].x = 99;",
+        "for i in 0..2 { var c = [[Q(i)]].clone(); c[0][0] = ro; }",
+    ] {
+        println!("{body}");
+        let output = run(&format!(
+            r#"{INDEPENDENT}
+            fn attack(ro: Q) {{ {body} }}
+            fn main() {{ const v = Q(1); attack(v); io::println(v)!!; }}"#
+        ));
+        assert_eq!(output, "{x: 1}\n", "{body}");
+    }
+}
+
+#[test]
+fn a_leaf_returning_its_receiver_aliases_only_its_own_position() {
+    let output = run(r#"
+        use io;
+        use clone::Clone;
+        struct P { x: int }
+        extend P with Clone { fn clone(self) -> P { self } }
+        struct Two { a: P[], b: P[] }
+        extend Two with Clone;
+        fn attack(ro: P) {
+            var copy = Two([P(0)], [P(0)]).clone(); copy.a.append(ro); copy.b[0].x = 99;
+            var a = [P(0)]; var b = [P(0)]; a.append(P(1)); b.append(P(1));
+            var (l, r) = (a, b).clone();
+            l.append(ro); r[0].x = 99;
+        }
+        fn main() { const v = P(1); attack(v); io::println(v)!!; }
+        "#);
+    assert_eq!(output, "{x: 1}\n");
+}
+
+#[test]
+fn positions_of_one_traversal_that_share_a_copy_alias_each_other() {
+    // In every program the two positions written below hold one container, so
+    // the second write would change the read-only `v`.
+    let helpers = r#"
+        fn pair(x: Q[], y: Q[], ro: Q) { var c = (x, y).clone(); c.0[0] = ro; c.1[0].x = 99; }
+        fn fields(t: Two, ro: Q) { var c = t.clone(); c.a[0] = ro; c.b[0].x = 99; }
+        fn bounded[T: type + Clone](t: T) -> T { t.clone() }
+        fn duplicate(t: Two) -> Two { t.clone() }
+        struct Mid { two: Two }
+        extend Mid with Clone;
+        struct Top { mid: Mid }
+        extend Top with Clone;
+        struct Node { next: Node?, a: Q[], b: Q[] }
+        extend Node with Clone;
+        const SHARED = [Q(0)];
+        fn global(x: Q[], ro: Q) { var c = (x, SHARED).clone(); c.0[0] = ro; c.1[0].x = 99; }
+        fn identity(x: Q[]) -> Q[] { x }
+        fn hold(into: Q[][], x: Q[]) { into.append(x); }
+        fn make() -> (Q[], Q[]) { const a = [Q(0)]; (a, a) }
+    "#;
+    for body in [
+        "const a = [Q(0)]; var c = (a, a).clone(); c.0[0] = v; var w = c.1[0]; w.x = 99;",
+        "const a = [Q(0)]; var c = (a, a).clone(); var l = c.0; var r = c.1; l[0] = v; r[0].x = 99;",
+        "const a = [Q(0)]; var c = (a, a).clone(); c.0.append(v); c.1[1].x = 99;",
+        "const a = [Q(0)]; var c = [a, a].clone(); c[0][0] = v; c[1][0].x = 99;",
+        "const a = [Q(0)]; var c = ([a], a).clone(); c.0[0][0] = v; c.1[0].x = 99;",
+        "const a = [Q(0)]; const source = (a, a); var c = [source].clone(); \
+         c[0].0[0] = v; c[0].1[0].x = 99;",
+        "const a = [Q(0)]; var c = ((a, 1), (a, 2)).clone(); c.0.0[0] = v; c.1.0[0].x = 99;",
+        "const a = [Q(0)]; var c = Two(a, a).clone(); c.a[0] = v; c.b[0].x = 99;",
+        "const a = [Q(0)]; var c = Two(a, a).clone(); var l = c.a; var r = c.b; \
+         l.append(v); r[1].x = 99;",
+        "const a = [Q(0)]; var c = [Two(a, a)].clone(); c[0].a[0] = v; c[0].b[0].x = 99;",
+        "const a = [Q(0)]; var c = Stack(a, a).clone(); c.items[0] = v; c.spare[0].x = 99;",
+        "var rows: Q[][] = []; const a = [Q(0)]; rows.append(a); rows.append(a); \
+         var c = (rows[0], rows[1]).clone(); c.0[0] = v; c.1[0].x = 99;",
+        "const a = [Q(0)]; pair(a, a, v);",
+        "const a = [Q(0)]; fields(Two(a, a), v);",
+        "const a = [Q(0)]; var c = bounded(Two(a, a)); c.a[0] = v; c.b[0].x = 99;",
+        "const a = [Q(0)]; var c = duplicate(Two(a, a)); c.a[0] = v; c.b[0].x = 99;",
+        "const a = [Q(0)]; var c = Mid(Two(a, a)).clone(); c.two.a[0] = v; c.two.b[0].x = 99;",
+        "const a = [Q(0)]; var c = Top(Mid(Two(a, a))).clone(); \
+         c.mid.two.a[0] = v; c.mid.two.b[0].x = 99;",
+        "const a = [Q(0)]; var c = Node(Node(nil, a, a), [], []).clone(); const next = c.next; \
+         if next != nil { var l = next.a; l[0] = v; next.b[0].x = 99; }",
+        "const same = fn(x: Q[]) -> Q[] { x }; const a = [Q(0)]; \
+         var c = ((same)(a), a).clone(); c.0[0] = v; c.1[0].x = 99;",
+        "global(SHARED, v);",
+        "const a = [Q(0)]; const run = fn[v](x: Q[], y: Q[]) -> nil { \
+         var c = (x, y).clone(); c.0[0] = v; c.1[0].x = 99; }; (run)(a, a);",
+        "const a = [Q(0)]; const run = fn[a, v](y: Q[]) -> nil { \
+         var c = (a, y).clone(); c.0[0] = v; c.1[0].x = 99; }; (run)(a);",
+        "const a = [Q(0)]; const rows = [a]; const run = fn[a, rows, v]() -> nil { \
+         var c = (rows[0], a).clone(); c.0[0] = v; c.1[0].x = 99; }; (run)();",
+        "const a = [Q(0)]; var c = (identity(a), a).clone(); c.0[0] = v; c.1[0].x = 99;",
+        "var held: Q[][] = []; const a = [Q(0)]; hold(held, a); \
+         var c = (held[0], a).clone(); c.0[0] = v; c.1[0].x = 99;",
+        "const a = make(); var c = (a.0, a.1).clone(); c.0[0] = v; c.1[0].x = 99;",
+        "const a = [Q(0)]; var c = [(a, [Q(1)]), ([Q(2)], a)].clone(); \
+         c[0].0[0] = v; c[1].1[0].x = 99;",
+    ] {
+        assert_rejects(
+            &format!("{INDEPENDENT}{helpers}\nfn main() {{ const v = Q(1); {body} }}"),
+            &["cannot mutate through const/read-only access"],
+        );
+    }
+    for body in [
+        // A function value may return what it captured.
+        "const a = [Q(0)]; const give = fn[a]() -> Q[] { a }; \
+         var c = ((give)(), a).clone(); c.0[0] = v; c.1[0].x = 99;",
+        "const a = [Q(0)]; const give = fn[a]() -> Q[] { a }; \
+         var c = (a, (give)()).clone(); c.0[0] = v; c.1[0].x = 99;",
+    ] {
+        assert_rejects(
+            &format!("{INDEPENDENT}\nfn main() {{ const v = Q(1); {body} }}"),
+            &["cannot mutate through const/read-only access"],
+        );
+    }
+    assert_rejects(
+        &format!(
+            "{INDEPENDENT}
+            @async fn later(x: Q[]) -> Q[] {{ x }}
+            @async fn main() -> nil {{
+                const v = Q(1); const a = [Q(0)];
+                var c = (await later(a)!!, a).clone(); c.0[0] = v; c.1[0].x = 99;
+            }}"
+        ),
+        &["cannot mutate through const/read-only access"],
+    );
+}

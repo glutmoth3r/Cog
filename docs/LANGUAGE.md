@@ -993,7 +993,19 @@ Cloning an array, a tuple, or a struct with a derived `Clone` works as follows:
 
 The copy is writable only where its parts are new: a method that returns `self`,
 or a value reachable from it, leaves that element subject to the access rules of
-the source. WASI supports only a direct or nilable call of one implementation;
+the source.
+
+Separate containers of a copy are checked separately: after
+`var c = ([Id(1)], [Id(2)]).clone();`, storing a read-only value in `c.0[0]` does
+not restrict `c.1`. One traversal copies a shared container once, so the checker
+treats positions of one type as one object unless it can see that their sources
+differ. It cannot see that for two values it receives from outside the function,
+such as two parameters, or for the result of a call through a function value. A
+derived `clone` is checked against the receiver of each call, including a derived
+field of it; fields of more deeply nested structs, and the positions of a copy
+with more than 32 containers and calls, are treated as possibly shared.
+
+WASI supports only a direct or nilable call of one implementation;
 cloning arrays or tuples and derived `Clone` require the VM, JIT, or native
 backend. Compile-time code cannot call `Clone` implementations.
 
