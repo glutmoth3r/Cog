@@ -34,6 +34,23 @@ cleanup, so exits and `defer` blocks multiply. The last limit applies before
 optimization and is twice the 1,000,000 instructions an artifact may hold. These
 limits are fixed and have no configuration.
 
+Inferred types are bounded as well, because declarations such as repeated
+`const b = (a, a);` double a type each time:
+
+| Inferred types | Limit | Diagnostic |
+| --- | --- | --- |
+| Parts of one type | 10,000 | `E4003` |
+| Types nested inside each other | 256 levels | `E4003` |
+| Parts of all types larger than 256 parts, in one check of the program | 4,000,000 | `E4003` |
+
+Every type written inside another is a part: `(int, str[])` has four. A struct or
+enum is one part, whatever its fields hold, plus its type arguments; a long name,
+such as that of a nested generic instance, counts once more per 64 bytes. The
+total counts each expression, so many uses of one large value add up. A generic
+instance with a large type argument is also estimated against the specialization
+allocation budget before it is built. Diagnostics print about the first kilobyte
+of a long type.
+
 ```text
 UTF-8 source → recovering lexer/parser → module/name resolution → semantic checking
              → direct instruction emission → .cogb → validated loader/linker → VM

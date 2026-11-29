@@ -2,7 +2,7 @@
 use crate::ast::*;
 
 pub(crate) const MAX_COST: usize = 64 * 1024 * 1024;
-const NODE_COST: usize = 256;
+pub(crate) const NODE_COST: usize = 256;
 const MAX_PENDING_NODES: usize = MAX_COST / NODE_COST;
 
 struct Pending<'a> {

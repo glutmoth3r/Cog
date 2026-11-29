@@ -8,15 +8,19 @@ use crate::diagnostic::{Diagnostic, DiagnosticSuggestion, SourceSpan};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 mod dispatch;
+mod type_size;
 pub(crate) mod writes;
 use dispatch::Dispatch;
 pub(crate) use dispatch::{BoundCall, BoundCalls};
+use type_size::{Excess, TypeBudget};
 use writes::Writes;
 
 const CLONE_TRAIT: &str = "$core::clone::Clone";
 const EQ_TRAIT: &str = "$core::eq::Eq";
 const HASHABLE_TRAIT: &str = "$core::collections::Hashable";
 const MAX_TRAIT_COHERENCE_WORK: usize = 1_000_000;
+/// Bytes of one type in a diagnostic before the rest is elided.
+const MAX_TYPE_DISPLAY_BYTES: usize = 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Type {
@@ -1205,55 +1209,82 @@ impl Type {
     }
 
     fn display(&self) -> String {
+        let mut text = String::new();
+        if self.render(&mut text).is_none() {
+            text.push_str("...");
+        }
+        text
+    }
+
+    /// Append the type, stopping with `None` once the text is long. A few
+    /// declarations can infer a type far too large to print.
+    fn render(&self, text: &mut String) -> Option<()> {
+        if text.len() >= MAX_TYPE_DISPLAY_BYTES {
+            return None;
+        }
+        let list = |text: &mut String, items: &[Type]| {
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    text.push_str(", ");
+                }
+                item.render(text)?;
+            }
+            Some(())
+        };
+        let enclosed = |text: &mut String, inner: &Type, suffix: &str| {
+            let parenthesized = matches!(inner, Self::Function(..));
+            if parenthesized {
+                text.push('(');
+            }
+            inner.render(text)?;
+            if parenthesized {
+                text.push(')');
+            }
+            text.push_str(suffix);
+            Some(())
+        };
         match self {
-            Self::Primitive(base, nilable) => TypeAnnotation {
-                kind: TypeKind::Primitive(*base),
-                nilable: *nilable,
-            }
-            .display(),
-            Self::Nullable(inner) if matches!(**inner, Self::Function(..)) => {
-                format!("({})?", inner.display())
-            }
-            Self::Nullable(inner) => format!("{}?", inner.display()),
-            Self::Nil => "nil".into(),
-            Self::Never => "<no normal exit>".into(),
-            Self::EmptyArray => "empty array".into(),
-            Self::Array(element) if matches!(**element, Self::Function(..)) => {
-                format!("({})[]", element.display())
-            }
-            Self::Array(element) => format!("{}[]", element.display()),
-            Self::Task(result) => format!("Task[{}]", result.display()),
-            Self::Tuple(items) => format!(
-                "({})",
-                items
-                    .iter()
-                    .map(Type::display)
-                    .collect::<Vec<_>>()
-                    .join(", ")
+            Self::Primitive(base, nilable) => text.push_str(
+                &TypeAnnotation {
+                    kind: TypeKind::Primitive(*base),
+                    nilable: *nilable,
+                }
+                .display(),
             ),
-            Self::Function(parameters, result) => format!(
-                "fn({}) -> {}",
-                parameters
-                    .iter()
-                    .map(Type::display)
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                result.display()
-            ),
-            Self::Bytes => "bytes".into(),
-            Self::StrBuf => "string builder".into(),
-            Self::Handle => "resource".into(),
-            Self::Record => "record".into(),
-            Self::Struct(_, name, arguments) if !arguments.is_empty() => format!(
-                "{NOMINAL_MARK}{}[{}]",
-                name,
-                arguments
-                    .iter()
-                    .map(Type::display)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-            Self::Struct(_, name, _) => format!("{NOMINAL_MARK}{name}"),
+            Self::Nullable(inner) => enclosed(text, inner, "?")?,
+            Self::Nil => text.push_str("nil"),
+            Self::Never => text.push_str("<no normal exit>"),
+            Self::EmptyArray => text.push_str("empty array"),
+            Self::Array(element) => enclosed(text, element, "[]")?,
+            Self::Task(result) => {
+                text.push_str("Task[");
+                result.render(text)?;
+                text.push(']');
+            }
+            Self::Tuple(items) => {
+                text.push('(');
+                list(text, items)?;
+                text.push(')');
+            }
+            Self::Function(parameters, result) => {
+                text.push_str("fn(");
+                list(text, parameters)?;
+                text.push_str(") -> ");
+                result.render(text)?;
+            }
+            Self::Bytes => text.push_str("bytes"),
+            Self::StrBuf => text.push_str("string builder"),
+            Self::Handle => text.push_str("resource"),
+            Self::Record => text.push_str("record"),
+            Self::Struct(_, name, arguments) => {
+                text.push(NOMINAL_MARK);
+                text.push_str(name);
+                if !arguments.is_empty() {
+                    text.push('[');
+                    list(text, arguments)?;
+                    text.push(']');
+                }
+            }
             // A value typed by one variant is still reported as its enum.
             Self::Enum(_, name) => {
                 let name = match name.rsplit_once("::") {
@@ -1265,14 +1296,15 @@ impl Type {
                     }
                     _ => name,
                 };
-                format!("{NOMINAL_MARK}{name}")
+                text.push(NOMINAL_MARK);
+                text.push_str(name);
             }
-            Self::Named(name) => name.clone(),
-            Self::Generic(name) => name.clone(),
-            Self::Dynamic => "dynamic".into(),
-            Self::ErrorValue => "error".into(),
-            Self::Poison => "<invalid>".into(),
+            Self::Named(name) | Self::Generic(name) => text.push_str(name),
+            Self::Dynamic => text.push_str("dynamic"),
+            Self::ErrorValue => text.push_str("error"),
+            Self::Poison => text.push_str("<invalid>"),
         }
+        Some(())
     }
 
     fn join(self, other: Self) -> Self {
@@ -1618,6 +1650,7 @@ struct Checker<'a> {
     /// A callee the compiler has already selected for a synthesized call.
     forced_method: Option<(usize, Type, &'a ExtensionMethod)>,
     trait_coherence_work: usize,
+    type_budget: TypeBudget,
     current_function: Option<String>,
     method_calls: HashMap<CallSite, String>,
     iteration_calls: HashMap<CallSite, Vec<Option<IterationMethods>>>,
@@ -1878,6 +1911,7 @@ fn check_pass<'a>(
         probed: BoundCalls::default(),
         forced_method: None,
         trait_coherence_work: 0,
+        type_budget: TypeBudget::default(),
         current_function: None,
         method_calls: HashMap::new(),
         iteration_calls: HashMap::new(),
@@ -2863,6 +2897,43 @@ impl<'a> Checker<'a> {
             kind,
             nilable: matches!(ty, Type::Primitive(_, true)),
         })
+    }
+
+    /// The type, or Poison with a diagnostic when it exceeds the compiler's
+    /// bounds on inferred types.
+    fn bounded_type(&mut self, ty: Type, span: Option<&SourceSpan>) -> Type {
+        match self.type_budget.charge(&ty) {
+            Ok(()) => ty,
+            Err(excess) => {
+                self.report_excess(excess, span);
+                Type::Poison
+            }
+        }
+    }
+
+    fn report_excess(&mut self, excess: Excess, span: Option<&SourceSpan>) {
+        // One report is enough: every later use of such a type repeats it.
+        if self.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == "E4003" && diagnostic.message.contains("inferred type")
+        }) {
+            return;
+        }
+        let help = match excess {
+            Excess::Size | Excess::Depth => {
+                "declare a `struct` for the inner shape, which counts as one part, or keep the values in separate bindings"
+            }
+            Excess::Total => {
+                "reuse fewer values of very large types, or declare a `struct` for the repeated shape"
+            }
+        };
+        self.diagnostics.push(
+            Diagnostic::new(
+                "E4003",
+                excess.message(),
+                span.cloned().or_else(|| self.location.clone()),
+            )
+            .help(help),
+        );
     }
 
     fn charge_trait_coherence(&mut self, amount: usize, span: Option<&SourceSpan>) -> bool {
@@ -3869,10 +3940,14 @@ impl<'a> Checker<'a> {
         substitutions: &HashMap<String, Type>,
     ) -> Type {
         let ty = match &annotation.kind {
-            TypeKind::TypeParameter(name) => substitutions
-                .get(name)
-                .cloned()
-                .unwrap_or(Type::Generic(name.clone())),
+            // A signature may repeat a parameter whose argument is large.
+            TypeKind::TypeParameter(name) => {
+                let argument = substitutions
+                    .get(name)
+                    .cloned()
+                    .unwrap_or(Type::Generic(name.clone()));
+                self.bounded_type(argument, None)
+            }
             TypeKind::Array(element) => {
                 Type::Array(Box::new(self.substituted_type(element, substitutions)))
             }
@@ -6250,6 +6325,7 @@ impl<'a> Checker<'a> {
             self.location = Some(span.clone());
         }
         let result = self.associated_call(target, method, type_arguments, args, expr, expected);
+        let result = self.bounded_type(result, expr.span());
         c_record_kind(
             &mut self.access_facts,
             crate::mutability::expr_id(expr),
@@ -6452,7 +6528,14 @@ impl<'a> Checker<'a> {
         if let Some(span) = expr.span() {
             self.location = Some(span.clone());
         }
-        let result = self.expr_inner(expr);
+        let result = if self.type_budget.is_exhausted() {
+            // Rejected already: stop copying large types out of the bindings.
+            self.report_excess(Excess::Total, expr.span());
+            Type::Poison
+        } else {
+            let result = self.expr_inner(expr);
+            self.bounded_type(result, expr.span())
+        };
         if result == Type::concrete(VarType::UInt) {
             self.uint_expressions
                 .insert(crate::mutability::expr_id(expr));

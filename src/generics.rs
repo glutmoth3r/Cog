@@ -19,6 +19,9 @@ const MAX_SPECIALIZATIONS: usize = 256;
 // the aggregate estimated AST work across those full-program passes as well as
 // bounding the AST clones themselves.
 const MAX_SPECIALIZATION_ANALYSIS_COST: usize = 8 * crate::ast_budget::MAX_COST;
+/// Type arguments up to this many parts do not need an estimate of the
+/// instance before it is built.
+const SMALL_ARGUMENT_PARTS: usize = 64;
 
 pub(crate) fn expand(
     source: &Program,
@@ -272,10 +275,20 @@ fn specialization_additions(
                 None,
             )]);
         };
-        check_allocation(
-            *allocation_cost,
-            crate::ast_budget::function(template).map_err(budget_error)?,
-        )?;
+        let template_cost = crate::ast_budget::function(template).map_err(budget_error)?;
+        // Substitution copies a large argument to every use of its parameter,
+        // so bound the instance before building it.
+        let mut largest = 0;
+        for argument in specialization.arguments.values() {
+            largest = largest.max(crate::ast_budget::annotation(argument).map_err(budget_error)?);
+        }
+        let parts = largest / crate::ast_budget::NODE_COST;
+        let estimate = if parts > SMALL_ARGUMENT_PARTS {
+            template_cost.saturating_mul(parts)
+        } else {
+            template_cost
+        };
+        check_allocation(*allocation_cost, estimate)?;
         let mut instance = template.clone();
         specialize_function(&mut instance, &specialization.arguments);
         instance.name.clone_from(&specialization.name);
