@@ -274,12 +274,10 @@ type; it is used by the array utilities to preserve type information for empty r
 the built-in implementations cover int, uint, bigint, float, bool, char, nil, and str. Programs
 can add `Eq[T]` implementations for their own types. `min` and `max` propagate
 errors found while reading the array and return the original selected element,
-preserving aliases for shared values. Structural `.clone()` creates an
-independent array container and recursively copies nested arrays and tuples when all
-elements are supported primitive or nested container values. It does not share the
-mutability of the source container or its nested containers, while repeated nested
-references within the source remain shared within the copy. Clone recursion is limited
-to 64 nested arrays/tuples; deeper values return ResourceLimit.
+preserving aliases for shared values. [`.clone()`](LANGUAGE.md#cloning) copies
+an array and its nested arrays and tuples, calling the `Clone` implementation of
+every other element. Repeated nested containers within the source remain shared
+within the copy. More than 64 nested arrays/tuples return ResourceLimit.
 
 ```cog
 @!include("std")

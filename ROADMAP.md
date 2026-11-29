@@ -109,9 +109,9 @@ remaining release acceptance gates, and the next language goals. See the [langua
     loops, native calls, and struct `==`/`!=` (a compile error, because `eq::Eq`
     runs only at runtime) remain outside it. WASI materialization covers supported
     arrays. Tuples and enums require the VM, JIT, or native backend.
-  - Beta excludes composing user-defined `Clone` implementations through arrays
-    and tuples. Structural cloning remains available for supported primitive leaves
-    and nested arrays/tuples; custom implementations remain usable in generic calls.
+  - Arrays and tuples [compose](docs/LANGUAGE.md#cloning) the `Clone`
+    implementations of their elements, and `extend Struct with Clone;` derives
+    one field by field. WASI does not support these composed copies.
 - Evolve scalar types in stages. `char` is a Unicode scalar with single-quoted
   literals, explicit string conversion, scalar-order comparisons, string
   iteration, and bytecode/SDK representations. `uint` is a checked unsigned
@@ -204,8 +204,8 @@ thread-safe scheduler wakeups. Detach and async closures remain future work.
    `?` inside explicit generic arguments of expressions. Struct `==` and `!=` call an explicit
    `eq::Eq[Self]` implementation, and `cog check` rejects structs without one.
    Compile-time evaluation still compares structs without that implementation
-   (equal records compare as `false`). Decide whether a built-in struct
-   `.clone()` should exist.
+   (equal records compare as `false`). Structs have no implicit `.clone()`;
+   the derive is opt-in.
 6. Extend the WASI backend only by owner decision. `str::to_int`, `to_uint`,
    `to_bool`, `to_char`, `str::builder`, `build`, `fmt::write`, `replace`, arrays
    and structs have VM parity (tests/wasm.rs); the guest has no cycle collector.

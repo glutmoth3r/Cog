@@ -211,7 +211,10 @@ fn a_standard_trait_cannot_override_the_structural_clone_of_arrays() {
         "#,
     )
     .unwrap_err();
-    assert!(error.contains(MISPLACED), "{error}");
+    assert!(
+        error.contains("`Clone` cannot be implemented for `T[]`"),
+        "{error}"
+    );
 }
 
 #[test]

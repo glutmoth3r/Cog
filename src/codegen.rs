@@ -4,6 +4,7 @@
 //! their call-site, type, and effect facts rather than re-deriving language rules
 //! while writing instructions. The backend patches control-flow targets, optimizes
 //! compiler output, and verifies the result before returning it.
+use crate::analysis::{COMPOSED_CLONE, ClonePlan, STRUCTURAL_CLONE};
 use crate::ast::{
     BinOp, BindingPattern, Block, CallArgument, ClosureCapture, EnumVariant, Expr, FallbackKind,
     ForClause, FunctionDecl, InlineMode, Item, MatchPattern, Param, Program, Stmt, StringPart,
@@ -12,6 +13,7 @@ use crate::ast::{
 use crate::backend::{CompiledProgram, Emitter, Label};
 use crate::builtins::Builtin;
 use crate::instruction::{Instruction, ValueType};
+use crate::runtime::clone::CloneShape;
 use crate::value::{RuntimeType, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
@@ -990,6 +992,7 @@ fn runtime_type(annotation: &crate::ast::TypeAnnotation) -> Option<RuntimeType> 
 struct Codegen<'a> {
     functions: &'a HashMap<String, FunctionSig<'a>>,
     method_calls: &'a HashMap<crate::analysis::CallSite, String>,
+    clone_plans: &'a HashMap<crate::analysis::CallSite, ClonePlan>,
     iteration_calls:
         &'a HashMap<crate::analysis::CallSite, Vec<Option<crate::analysis::IterationMethods>>>,
     call_specializations: &'a HashMap<crate::analysis::CallSite, String>,
@@ -1355,6 +1358,7 @@ fn emit_program(
     let mut cg = Codegen {
         functions: &functions,
         method_calls: &checked.method_calls,
+        clone_plans: &checked.clone_plans,
         iteration_calls: &checked.iteration_calls,
         call_specializations: &checked.call_specializations,
         struct_call_specializations: &checked.struct_call_specializations,
@@ -3170,6 +3174,159 @@ impl<'a> Codegen<'a> {
         Ok(())
     }
 
+    /// Replaces the value on the stack by its composed clone. A value that is
+    /// itself copied by one implementation calls it directly. Otherwise the
+    /// native copies the containers first and lists the positions that each
+    /// implementation must then fill, in order.
+    fn compile_composed_clone(
+        &mut self,
+        call_site: &crate::analysis::CallSite,
+        scopes: &mut Scopes,
+    ) -> Result<(), CodegenError> {
+        let plan = self
+            .clone_plans
+            .get(call_site)
+            .cloned()
+            .ok_or_else(|| CodegenError::new("composed `clone()` has no plan"))?;
+        let done = self.fresh_label("clone_done");
+        let direct = match &plan.shape {
+            CloneShape::Leaf(leaf) => Some((*leaf, false)),
+            CloneShape::Nullable(inner) => match **inner {
+                CloneShape::Leaf(leaf) => Some((leaf, true)),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((leaf, nilable)) = direct {
+            if nilable {
+                self.out
+                    .extend([Instruction::Dup, Instruction::IsType(ValueType::Nil)]);
+                self.out.jump(Instruction::JumpIfTrue(0), done);
+            }
+            self.out.call(plan.leaves[leaf].callee(), 1);
+            self.propagate_call_error(scopes, call_site)?;
+            self.out.bind(done);
+            return Ok(());
+        }
+        self.out.emit(Instruction::Push(Value::Str(Rc::from(
+            plan.shape.encode().as_str(),
+        ))));
+        self.out.call_native(crate::runtime::clone_collect_import());
+        // The traversal failed before any implementation ran.
+        self.out
+            .extend([Instruction::Dup, Instruction::IsType(ValueType::Error)]);
+        self.out.jump(Instruction::JumpIfTrue(0), done);
+        let work = scopes.reserve_slot();
+        let position = scopes.reserve_slot();
+        let next = self.fresh_label("clone_next");
+        let filled = self.fresh_label("clone_filled");
+        self.out.extend([
+            Instruction::Store(work),
+            Instruction::Push(Value::Int(1)),
+            Instruction::Store(position),
+        ]);
+        self.out.bind(next);
+        self.out.extend([
+            Instruction::Load(position),
+            Instruction::Load(work),
+            Instruction::Len,
+            Instruction::Lt,
+        ]);
+        self.out.jump(Instruction::JumpIfFalse(0), filled);
+        // One entry of the list: a container, a position and an implementation.
+        let entry = |offset: i64| {
+            [
+                Instruction::Load(work),
+                Instruction::Load(position),
+                Instruction::Push(Value::Int(offset)),
+                Instruction::Add,
+                Instruction::Index,
+            ]
+        };
+        let result = scopes.reserve_slot();
+        self.out.extend(entry(0));
+        self.out.extend(entry(1));
+        // Below the value to copy stay the container and key that receive it.
+        self.out.extend(entry(0));
+        self.out.extend(entry(1));
+        self.out.emit(Instruction::Index);
+        let called = self.fresh_label("clone_called");
+        for (index, leaf) in plan.leaves.iter().enumerate() {
+            let other = self.fresh_label("clone_other_leaf");
+            let last = index + 1 == plan.leaves.len();
+            if !last {
+                self.out.extend(entry(2));
+                self.out
+                    .extend([Instruction::Push(Value::Int(index as i64)), Instruction::Eq]);
+                self.out.jump(Instruction::JumpIfFalse(0), other);
+            }
+            self.out.call(leaf.callee(), 1);
+            self.propagate_clone_error(scopes, call_site, result, done)?;
+            if !last {
+                self.out.jump(Instruction::Jump(0), called);
+                self.out.bind(other);
+            }
+        }
+        self.out.bind(called);
+        self.out.extend([
+            Instruction::IndexSet,
+            Instruction::Dup,
+            Instruction::IsType(ValueType::Error),
+        ]);
+        self.out.jump(Instruction::JumpIfTrue(0), done);
+        self.out.extend([
+            Instruction::Pop,
+            Instruction::Load(position),
+            Instruction::Push(Value::Int(3)),
+            Instruction::Add,
+            Instruction::Store(position),
+        ]);
+        self.out.jump(Instruction::Jump(0), next);
+        self.out.bind(filled);
+        // The first element of the list holds the finished copy.
+        self.out.extend([
+            Instruction::Load(work),
+            Instruction::Push(Value::Int(0)),
+            Instruction::Index,
+            Instruction::Push(Value::Int(0)),
+            Instruction::Index,
+            Instruction::Push(Value::Nil),
+            Instruction::Store(work),
+        ]);
+        self.out.bind(done);
+        Ok(())
+    }
+
+    /// Handles a propagating return from one call of a composed clone: the
+    /// partial copy is discarded. A directly inspected clone takes the Error as
+    /// its value, as an ordinary inspected call does.
+    fn propagate_clone_error(
+        &mut self,
+        scopes: &mut Scopes,
+        call_site: &crate::analysis::CallSite,
+        result: usize,
+        done: Label,
+    ) -> Result<(), CodegenError> {
+        let returned = self.fresh_label("clone_returned");
+        self.out.jump(Instruction::JumpIfNoPropagation(0), returned);
+        if self.observed_propagation_call.as_ref() == Some(call_site) {
+            // Drop the pending position below the Error.
+            self.out.extend([
+                Instruction::Store(result),
+                Instruction::Pop,
+                Instruction::Pop,
+                Instruction::Load(result),
+            ]);
+            self.out.jump(Instruction::Jump(0), done);
+        } else if self.error_handler.is_some() || self.cleanup_boundary.is_some() {
+            self.guard_error(scopes)?;
+        } else {
+            self.propagate_error(scopes)?;
+        }
+        self.out.bind(returned);
+        Ok(())
+    }
+
     fn compile_default(
         &mut self,
         value: &Expr,
@@ -3311,14 +3468,17 @@ impl<'a> Codegen<'a> {
         scopes: &mut Scopes,
     ) -> Result<(), CodegenError> {
         if let Some(name) = extension {
-            if name == "$vm::structural_clone" {
+            if name == STRUCTURAL_CLONE || name == COMPOSED_CLONE {
                 if !args.is_empty() {
                     return Err(CodegenError::new("method `clone()` expects 0 arguments"));
                 }
                 self.compile_expr(receiver, scopes)?;
-                self.out
-                    .call_native(crate::runtime::structural_clone_import());
-                return Ok(());
+                if name == STRUCTURAL_CLONE {
+                    self.out
+                        .call_native(crate::runtime::structural_clone_import());
+                    return Ok(());
+                }
+                return self.compile_composed_clone(&call_site, scopes);
             }
             let sig = self.functions.get(name).cloned().ok_or_else(|| {
                 CodegenError::new(format!("unknown extension method `{method}()`"))

@@ -1,7 +1,9 @@
 //! Read-only access capabilities and inferred heap mutation effects. This is a
 //! source semantic pass: assignment still shares objects and bytecode is unchanged.
+use crate::analysis::ClonePlan;
 use crate::ast::*;
 use crate::diagnostic::{Diagnostic, SourceSpan};
+use crate::runtime::clone::CloneShape;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 // Nested defaults recurse through checking and code generation.
@@ -45,6 +47,8 @@ pub(crate) struct Facts {
     pub specializations: HashMap<usize, String>,
     pub mutating_calls: BTreeSet<usize>,
     pub structural_clones: BTreeSet<usize>,
+    /// Clones that call `Clone` implementations or rebuild a struct.
+    pub clone_plans: HashMap<usize, ClonePlan>,
     pub globals: HashMap<usize, String>,
     pub symbol_names: HashMap<String, String>,
     pub invalid_bindings: BTreeSet<usize>,
@@ -1872,6 +1876,10 @@ impl<'a> Pass<'a> {
                 if self.facts.structural_clones.contains(&expr_id(expr)) {
                     return self.allocate(Root::Fresh(expr_id(expr), 0));
                 }
+                let facts = self.facts;
+                if let Some(plan) = facts.clone_plans.get(&expr_id(expr)) {
+                    return self.composed_clone(expr, plan, &plan.shape, &value, &mut 0);
+                }
                 let inferred_generic_mutation = self.generic_template
                     && matches!(receiver.node(), Expr::Ident(name)
                         if self.generic_mutating_methods
@@ -2322,6 +2330,92 @@ impl<'a> Pass<'a> {
             return result;
         }
         Access::default()
+    }
+
+    /// The result of a composed clone: fresh containers whose positions hold
+    /// what the selected `clone` methods return for the values at those
+    /// positions. A method may return its receiver, so the result is only as
+    /// independent as its callees make it. `node` numbers the containers.
+    fn composed_clone(
+        &mut self,
+        expr: &Expr,
+        plan: &ClonePlan,
+        shape: &CloneShape,
+        source: &Access,
+        node: &mut usize,
+    ) -> Access {
+        match shape {
+            CloneShape::Scalar => Access::default(),
+            // nil is kept without a call.
+            CloneShape::Nullable(inner) => self.branches(
+                None,
+                |_| Access::default(),
+                |pass| pass.composed_clone(expr, plan, inner, source, node),
+            ),
+            CloneShape::Array(element) => {
+                *node += 1;
+                let result = self.allocate(Root::Fresh(expr_id(expr), *node));
+                let item = self.project(source, &Key::AnyIndex);
+                // The array may be empty or hold any number of values.
+                let value = self.branches(
+                    None,
+                    |_| Access::default(),
+                    |pass| pass.composed_clone(expr, plan, element, &item, node),
+                );
+                let repeated = self.project(&value, &Key::Descendant);
+                self.state
+                    .many
+                    .extend(repeated.refs.into_iter().map(|r| r.path.root));
+                self.store(&result, Key::AnyIndex, value, false);
+                result
+            }
+            CloneShape::Tuple(items) => {
+                *node += 1;
+                let result = self.allocate(Root::Fresh(expr_id(expr), *node));
+                for (index, item) in items.iter().enumerate() {
+                    let key = Key::Index(index as i64);
+                    let source = self.project(source, &key);
+                    let value = self.composed_clone(expr, plan, item, &source, node);
+                    self.store(&result, key, value, true);
+                }
+                result
+            }
+            CloneShape::Fields(fields) => {
+                *node += 1;
+                let result = self.allocate(Root::Fresh(expr_id(expr), *node));
+                for (index, (name, field)) in fields.iter().enumerate() {
+                    let key = Key::Field(name.clone());
+                    let source = self.project(source, &key);
+                    let value = self.composed_clone(expr, plan, field, &source, node);
+                    self.store(&result, key, value.clone(), true);
+                    self.store(&result, Key::Index(index as i64), value, true);
+                }
+                result
+            }
+            CloneShape::Leaf(index) => {
+                let leaf = &plan.leaves[*index];
+                let instance = leaf
+                    .instance
+                    .as_deref()
+                    .filter(|name| self.summaries.contains_key(*name));
+                let pending = leaf.instance.is_some() && instance.is_none();
+                if pending {
+                    for reference in &source.refs {
+                        self.attempted.extend(&reference.locals);
+                    }
+                }
+                let name = instance.unwrap_or(&leaf.method);
+                let Some(summary) = self.summary_for(name) else {
+                    return Access::default();
+                };
+                let mut result =
+                    self.apply_call_summary(expr, name, summary, std::slice::from_ref(source));
+                if pending {
+                    self.add_pending_result(expr, &mut result);
+                }
+                result
+            }
+        }
     }
 
     /// Struct `==` and `!=` call an `Eq::equals` method, so its effects apply

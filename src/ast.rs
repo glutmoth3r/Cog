@@ -89,6 +89,26 @@ pub struct ExtendDecl {
     pub methods: Vec<ExtensionMethod>,
 }
 
+/// The method called by the body that `extend Type with Clone;` stands for.
+/// Source code cannot spell it.
+pub(crate) const DERIVE_CLONE_METHOD: &str = "$derive_clone";
+
+impl ExtendDecl {
+    /// For `extend Type with Trait;`, which asks the compiler to write the
+    /// methods, the location of the declaration.
+    pub(crate) fn derive_span(&self) -> Option<Option<&crate::diagnostic::SourceSpan>> {
+        let [method] = self.methods.as_slice() else {
+            return None;
+        };
+        let function = &method.function;
+        let Some(Expr::MethodCall(_, called, _)) = function.body.tail.as_deref().map(Expr::node)
+        else {
+            return None;
+        };
+        (called == DERIVE_CLONE_METHOD).then_some(function.result_span.as_ref())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TypeParameter {
     pub name: String,

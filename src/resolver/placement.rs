@@ -7,6 +7,7 @@
 //! used together, so a method cannot appear or disappear with an unrelated
 //! import.
 use super::*;
+use crate::analysis::CLONE_TRAIT;
 
 /// Bounds the chain of compile-time type aliases followed to a declaration.
 const MAX_ALIAS_DEPTH: usize = 64;
@@ -14,9 +15,10 @@ const MAX_ALIAS_DEPTH: usize = 64;
 /// The nominal head of an extension target.
 #[derive(Clone, Copy)]
 enum Head<'a> {
-    /// A primitive, array, tuple, function, or task type, which no module
-    /// declares.
+    /// A primitive, function, or task type, which no module declares.
     Builtin,
+    /// An array or tuple type, which no module declares either.
+    Aggregate,
     /// A struct or enum symbol.
     Declared(&'a str),
     /// A type alias computed at compile time.
@@ -38,7 +40,7 @@ impl<'a> Declarations<'a> {
     fn type_owner(&self, head: Head<'_>) -> Option<(&'a ModuleKey, &'a str)> {
         match head {
             Head::Declared(symbol) => self.symbols.get(symbol).copied(),
-            Head::Builtin | Head::Computed | Head::Unknown => None,
+            Head::Builtin | Head::Aggregate | Head::Computed | Head::Unknown => None,
         }
     }
 
@@ -59,11 +61,8 @@ impl<'a> Declarations<'a> {
 
     fn head(&self, ty: &'a TypeAnnotation, depth: usize) -> Head<'a> {
         match &ty.kind {
-            TypeKind::Primitive(_)
-            | TypeKind::Bytes
-            | TypeKind::Array(_)
-            | TypeKind::Tuple(_)
-            | TypeKind::Function { .. } => Head::Builtin,
+            TypeKind::Primitive(_) | TypeKind::Bytes | TypeKind::Function { .. } => Head::Builtin,
+            TypeKind::Array(_) | TypeKind::Tuple(_) => Head::Aggregate,
             TypeKind::ResolvedName { symbol, .. } | TypeKind::ResolvedApplied { symbol, .. } => {
                 self.symbol(symbol, depth)
             }
@@ -137,6 +136,17 @@ impl Resolver {
             if matches!(head, Head::Unknown) {
                 continue;
             }
+            // The checker rejects a `clone` of an array or tuple in any
+            // module, so that declaration gets no second diagnostic here.
+            if matches!(head, Head::Aggregate)
+                && (extension.trait_name.as_deref() == Some(CLONE_TRAIT)
+                    || extension
+                        .methods
+                        .iter()
+                        .any(|method| method.name == "clone"))
+            {
+                continue;
+            }
             let diagnostic = match &extension.trait_name {
                 None => self.misplaced_inherent_extension(owner, extension, head, &declarations),
                 Some(symbol) => {
@@ -157,7 +167,7 @@ impl Resolver {
     ) -> Option<Diagnostic> {
         let type_owner = declarations.type_owner(head);
         let allowed = match head {
-            Head::Builtin => owner.0 == CORE,
+            Head::Builtin | Head::Aggregate => owner.0 == CORE,
             _ => type_owner.is_some_and(|(module, _)| module == owner),
         };
         if allowed {
@@ -224,6 +234,26 @@ impl Resolver {
             return None;
         }
         let target = extension.target.display();
+        if extension.derive_span().is_some()
+            && trait_symbol == CLONE_TRAIT
+            && let Some((module, name)) = type_owner
+        {
+            let diagnostic = Diagnostic::new(
+                "E2001",
+                format!(
+                    "`{trait_source}` can be derived for `{target}` only in the module that declares `{name}`"
+                ),
+                extension_span(extension),
+            )
+            .note(format!(
+                "`{name}` is declared in {}",
+                self.describe_module(module)
+            ));
+            return Some(diagnostic.help(format!(
+                "move the derive to {}",
+                self.describe_module(module)
+            )));
+        }
         let diagnostic = Diagnostic::new(
             "E2001",
             format!(

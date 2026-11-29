@@ -149,12 +149,9 @@ Aliasing cannot increase mutation capability. `var b = const_array` creates a
 reassignable binding whose current object remains read-only through that path.
 Reassigning `b` to a fresh array can restore writable access. The analysis follows
 returned aliases and containers conservatively; complex safe calls can be rejected.
-`.clone()` creates an independent copy of arrays and tuples whose elements are
-structurally cloneable; nested arrays and tuples are copied recursively, preserving
-repeated references inside the copied graph. Strings and scalar values are immutable
-or copied by value. A custom nominal type can implement `Clone` for generic use.
-Composing custom implementations into automatic array or tuple cloning is outside
-the Beta contract.
+`.clone()` copies arrays and tuples element by element. The result is as
+independent as the [`Clone` implementations](#cloning) of its elements make it.
+Strings and scalar values are immutable or copied by value.
 
 ## Compile-time evaluation
 
@@ -915,6 +912,90 @@ statically known type, such as a number, struct without its own `len` method,
 record, or `bytes`. A type's own `len` method is called as `value.len()`, and a
 dynamic value is checked at run time.
 
+### Cloning
+
+The standard `clone` module declares `trait Clone { fn clone(self) -> Self; }`,
+implements it for primitive values, and provides the generic
+`clone::value[T: type + Clone](value: T)` helper. The compiler alone implements
+`Clone` for arrays and tuples: they are `Clone` when every element type is, and
+a nilable type is `Clone` when its underlying type is.
+
+The method name `clone` is reserved on arrays and tuples. Neither `Clone`,
+another trait, nor an inherent extension can declare it for such a target,
+including nilable forms and type aliases. Other types may use the name freely.
+
+A struct or enum implements `Clone` with a written method or, for structs, asks
+the compiler to derive it field by field with `extend Type with Clone;`:
+
+```cog
+@!include("std")
+use clone::Clone;
+use io;
+
+struct Id { value: int }
+
+extend Id with Clone {
+    fn clone(self) -> Id { Id(self.value + 100) }
+}
+
+struct Group { members: Id[], tags: str[], recent: str[] }
+extend Group with Clone;
+
+struct Stack[T: type] { items: T[] }
+extend[T: type + Clone] Stack[T] with Clone;
+
+fn main() -> nil {
+    const tags = ["new"];
+    const group = Group([Id(1)], tags, tags);
+    var copy = group.clone();
+    copy.tags.append("copied");
+    io::println(copy.recent)!!;                      // [new, copied]
+    io::println(group.tags)!!;                       // [new]
+    io::println([(Id(2), Stack([Id(3)]))].clone())!!;
+    // [[{value: 102}, {items: [{value: 103}]}]]
+}
+```
+
+Nothing is derived without the declaration. A derive belongs to the module that
+declares the struct, and every field type must be `Clone`; a generic derive must
+state the bounds that make its fields `Clone`, such as `[T: type + Clone]`. The
+derived method reads private fields and does not run field defaults. Other traits
+cannot be derived.
+
+Cloning an array, a tuple, or a struct with a derived `Clone` works as follows:
+
+- All containers are copied first, left to right and depth first, before any
+  `Clone` implementation of an element runs.
+- One such traversal covers one array or tuple with its nested containers, or the
+  fields of one derived struct. A container reached more than once within it is
+  copied once and stays shared in the result.
+- Then the `Clone` implementation of each remaining element is called once for
+  every position that holds it in the copy, in the same order. A value stored at
+  two positions is copied twice; a position inside a shared container counts
+  once. The call goes to the `Clone` implementation, never to another method
+  named `clone`.
+- Each such call is independent, whether the implementation is written or
+  derived: it does not share the traversal of its caller. A container shared
+  between two structs, or between a struct and the enclosing array, is therefore
+  copied separately by each.
+- An implementation cannot observe the partial copy. It may modify the source,
+  but the structure being copied was already taken, so such changes to containers
+  do not appear in the copy.
+- `nil` in a nilable position and an Error already stored in the source are kept
+  without a call, unless the implementation targets the nilable type itself. An
+  Error returned by an implementation is stored at its position. `!!` and `crash`
+  leave the clone as they leave any call, and the partial copy is discarded.
+- More than 64 nested arrays or tuples, or a cycle among them, produce
+  `ResourceLimit` before any implementation runs. A cycle that passes through
+  `Clone` implementations or derived structs recurses until the call stack limit
+  stops the program.
+
+The copy is writable only where its parts are new: a method that returns `self`,
+or a value reachable from it, leaves that element subject to the access rules of
+the source. WASI supports only a direct or nilable call of one implementation;
+cloning arrays or tuples and derived `Clone` require the VM, JIT, or native
+backend. Compile-time code cannot call `Clone` implementations.
+
 ### User-defined collection iteration
 
 User-defined collection types can participate in `for` loops through the
@@ -1093,13 +1174,6 @@ patterns such as `T[]`; the standard `array` module uses this to provide
 `items.swap(left, right)`. Program modules extend arrays only with traits (see
 [extensions](#extension-placement)).
 
-The standard `clone` module defines `Clone` for primitive values and provides the
-generic `clone::value[T: type + Clone](value: T)` helper. Arrays and tuples can be cloned
-structurally when their elements are supported primitive values or nested arrays and
-tuples. A nominal type can supply its own `Clone` implementation for generic use;
-automatic composition of that implementation inside an array or tuple is outside
-the Beta contract.
-
 Records use named fields and allow `.field` or string-key indexing. Structs declare
 fields, optional primitive/nullable annotations, and defaults. Required fields
 precede defaulted fields. Constructors use `Point(1)` or `Point(x: 1)`; records use
@@ -1156,9 +1230,11 @@ fn main() {}
 Ordinary extension methods are available for concrete nominal and compile-time
 resolved types. An `@comptime extend` can also implement a trait for its resolved
 target, including a type alias, subject to the module rule for trait
-implementations above. Trait method lookup is static and implementations are
-checked against their declared signatures. Generic specialization is bounded to 256 instances per
-compilation; recursive generic calls reuse the same instance.
+implementations above. The compiler owns `Clone` and the method name `clone` for
+array and tuple types, and `extend Type with Clone;` [derives](#cloning) `Clone`
+for a struct. Trait method lookup is static and implementations are checked
+against their declared signatures. Generic specialization is bounded to 256
+instances per compilation; recursive generic calls reuse the same instance.
 
 ## Modules and visibility
 

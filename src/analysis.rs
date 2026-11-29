@@ -7,15 +7,20 @@ use crate::builtins::Builtin;
 use crate::diagnostic::{Diagnostic, DiagnosticSuggestion, SourceSpan};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+mod clone;
 mod dispatch;
 mod type_size;
 pub(crate) mod writes;
+pub(crate) use clone::ClonePlan;
 use dispatch::Dispatch;
 pub(crate) use dispatch::{BoundCall, BoundCalls};
 use type_size::{Excess, TypeBudget};
 use writes::Writes;
 
-const CLONE_TRAIT: &str = "$core::clone::Clone";
+pub(crate) const CLONE_TRAIT: &str = "$core::clone::Clone";
+/// Method names recorded for calls of the built-in clone.
+pub(crate) const STRUCTURAL_CLONE: &str = "$vm::structural_clone";
+pub(crate) const COMPOSED_CLONE: &str = "$vm::composed_clone";
 const EQ_TRAIT: &str = "$core::eq::Eq";
 const HASHABLE_TRAIT: &str = "$core::collections::Hashable";
 const MAX_TRAIT_COHERENCE_WORK: usize = 1_000_000;
@@ -1394,17 +1399,6 @@ fn has_builtin_length(ty: &Type) -> bool {
     )
 }
 
-/// Whether the structural clone covers the type, where `leaf` accepts further
-/// cloneable element types.
-fn structurally_cloneable(ty: &Type, leaf: &dyn Fn(&Type) -> bool) -> bool {
-    match ty {
-        Type::Primitive(_, _) | Type::Nil => true,
-        Type::Array(element) | Type::Nullable(element) => structurally_cloneable(element, leaf),
-        Type::Tuple(items) => items.iter().all(|item| structurally_cloneable(item, leaf)),
-        other => leaf(other),
-    }
-}
-
 /// One type may define the same `equals` for both `eq::Eq` and
 /// `collections::Hashable`.
 fn equivalent_equality(
@@ -1658,12 +1652,15 @@ struct Checker<'a> {
     probe: Option<Vec<TypeParameter>>,
     /// Bound uses recorded on templates.
     probed: BoundCalls,
+    /// Diagnostics that the probe of a template keeps.
+    probe_diagnostics: Vec<Diagnostic>,
     /// A callee the compiler has already selected for a synthesized call.
     forced_method: Option<(usize, Type, &'a ExtensionMethod)>,
     trait_coherence_work: usize,
     type_budget: TypeBudget,
     current_function: Option<String>,
     method_calls: HashMap<CallSite, String>,
+    clone_plans: HashMap<CallSite, ClonePlan>,
     iteration_calls: HashMap<CallSite, Vec<Option<IterationMethods>>>,
     call_specializations: HashMap<CallSite, String>,
     struct_call_specializations: HashMap<CallSite, String>,
@@ -1696,6 +1693,8 @@ pub(crate) struct StructSpecialization {
 pub(crate) struct CheckResult {
     pub diagnostics: Vec<Diagnostic>,
     pub method_calls: HashMap<CallSite, String>,
+    /// How each composed clone copies its value.
+    pub clone_plans: HashMap<CallSite, ClonePlan>,
     pub iteration_calls: HashMap<CallSite, Vec<Option<IterationMethods>>>,
     pub call_specializations: HashMap<CallSite, String>,
     pub struct_call_specializations: HashMap<CallSite, String>,
@@ -1920,11 +1919,13 @@ fn check_pass<'a>(
         bound_calls,
         probe: None,
         probed: BoundCalls::default(),
+        probe_diagnostics: Vec::new(),
         forced_method: None,
         trait_coherence_work: 0,
         type_budget: TypeBudget::default(),
         current_function: None,
         method_calls: HashMap::new(),
+        clone_plans: HashMap::new(),
         iteration_calls: HashMap::new(),
         call_specializations: HashMap::new(),
         struct_call_specializations: HashMap::new(),
@@ -2040,11 +2041,17 @@ fn check_pass<'a>(
             );
         }
     }
+    // Extensions rejected as a whole register and check nothing.
+    let mut rejected_extensions = HashSet::new();
     for item in &program.items {
         let Item::Extend(extension) = item else {
             continue;
         };
         let target = c.annotation_type(&extension.target);
+        if c.declares_reserved_clone(extension, &target) || !c.accepts_derive(extension, &target) {
+            rejected_extensions.insert(std::ptr::from_ref(extension));
+            continue;
+        }
         if !extension.type_params.is_empty()
             && !matches!(target, Type::Struct(_, _, _) | Type::Array(_))
         {
@@ -2251,6 +2258,9 @@ fn check_pass<'a>(
             Item::Function(f) => c.check_function(f, function_modules),
             Item::Trait(_) => {}
             Item::Extend(extension) => {
+                if rejected_extensions.contains(&std::ptr::from_ref(extension)) {
+                    continue;
+                }
                 for method in &extension.methods {
                     c.check_function(&method.function, function_modules);
                 }
@@ -2280,6 +2290,7 @@ fn check_pass<'a>(
     CheckResult {
         diagnostics: c.diagnostics,
         method_calls: c.method_calls,
+        clone_plans: c.clone_plans,
         iteration_calls: c.iteration_calls,
         call_specializations: c.call_specializations,
         struct_call_specializations: c.struct_call_specializations,
@@ -2721,14 +2732,10 @@ impl<'a> Checker<'a> {
             return candidates.iter().any(|candidate| candidate == arguments);
         }
         let key = (ty.clone(), trait_name.to_owned(), arguments.to_vec());
-        let cloneable_parameter = |ty: &Type| {
-            self.probed_bound_arguments(ty, CLONE_TRAIT)
-                .is_some_and(|candidates| !candidates.is_empty())
-        };
         if self.trait_implementations.contains_key(&key)
             || (trait_name == CLONE_TRAIT
                 && arguments.is_empty()
-                && structurally_cloneable(ty, &cloneable_parameter))
+                && self.composes_clone(ty, visiting))
         {
             return true;
         }
@@ -3576,43 +3583,9 @@ impl<'a> Checker<'a> {
             }
         }
 
-        let mut annotations = HashMap::new();
-        for parameter in &function.type_params {
-            let Some(actual_type) = substitutions.get(&parameter.name) else {
-                return Type::Poison;
-            };
-            let Some(annotation) = self.type_annotation_for(actual_type) else {
-                self.error(
-                    "E2001",
-                    format!(
-                        "type {} cannot be used as a runtime generic argument",
-                        actual_type.display()
-                    ),
-                    expr.span(),
-                );
-                return Type::Poison;
-            };
-            annotations.insert(parameter.name.clone(), annotation);
-        }
-
-        let type_arguments = function
-            .type_params
-            .iter()
-            .filter_map(|parameter| substitutions.get(&parameter.name).cloned())
-            .collect::<Vec<_>>();
-        let key = (function.name.clone(), type_arguments);
-        let instance = if let Some(name) = self.specialization_names.get(&key) {
-            name.clone()
-        } else {
-            let specialized_name = format!("{}$spec{}", function.name, self.specializations.len());
-            self.specialization_names
-                .insert(key, specialized_name.clone());
-            self.specializations.push(Specialization {
-                template: function.name.clone(),
-                name: specialized_name.clone(),
-                arguments: annotations,
-            });
-            specialized_name
+        let Some(instance) = self.request_specialization(function, &substitutions, expr.span())
+        else {
+            return Type::Poison;
         };
         self.call_specializations.insert(
             expression_site(self.current_function.as_deref(), expr),
@@ -3636,6 +3609,47 @@ impl<'a> Checker<'a> {
         } else {
             result
         }
+    }
+
+    /// Names the instance of a generic function for one type per parameter and
+    /// asks the expansion to build it.
+    fn request_specialization(
+        &mut self,
+        function: &FunctionDecl,
+        substitutions: &HashMap<String, Type>,
+        span: Option<&SourceSpan>,
+    ) -> Option<String> {
+        let mut annotations = HashMap::new();
+        let mut type_arguments = Vec::with_capacity(function.type_params.len());
+        for parameter in &function.type_params {
+            let actual_type = substitutions.get(&parameter.name)?;
+            let Some(annotation) = self.type_annotation_for(actual_type) else {
+                self.error(
+                    "E2001",
+                    format!(
+                        "type {} cannot be used as a runtime generic argument",
+                        actual_type.display()
+                    ),
+                    span,
+                );
+                return None;
+            };
+            annotations.insert(parameter.name.clone(), annotation);
+            type_arguments.push(actual_type.clone());
+        }
+        let key = (function.name.clone(), type_arguments);
+        if let Some(name) = self.specialization_names.get(&key) {
+            return Some(name.clone());
+        }
+        let specialized_name = format!("{}$spec{}", function.name, self.specializations.len());
+        self.specialization_names
+            .insert(key, specialized_name.clone());
+        self.specializations.push(Specialization {
+            template: function.name.clone(),
+            name: specialized_name.clone(),
+            arguments: annotations,
+        });
+        Some(specialized_name)
     }
 
     fn generic_struct_call(
@@ -7568,10 +7582,15 @@ impl<'a> Checker<'a> {
                 } else {
                     self.expr(receiver_expr)
                 };
+                if method == DERIVE_CLONE_METHOD {
+                    self.invalidate_call_flow_facts();
+                    return self.derived_clone(expr, &receiver);
+                }
                 if let Some(result) = self.probe_method_call(expr, &receiver, method, args) {
                     return result;
                 }
                 let dispatch = self.dispatch_method(expr, method);
+                let proven_structural = matches!(dispatch, Dispatch::StructuralClone);
                 let mut hints = vec![None; args.len()];
                 let named = match &dispatch {
                     Dispatch::Method(_, selected) => Some(*selected),
@@ -7603,6 +7622,8 @@ impl<'a> Checker<'a> {
                 // An implementation for the nilable type itself accepts nil.
                 let accepts_receiver = match &dispatch {
                     Dispatch::Method(target, _) => *target == receiver,
+                    // A composed clone keeps nil.
+                    Dispatch::StructuralClone => true,
                     _ => self
                         .extension_methods
                         .contains_key(&(receiver.clone(), method.clone())),
@@ -7776,8 +7797,7 @@ impl<'a> Checker<'a> {
                     };
                 }
                 if method == "clone"
-                    && matches!(receiver, Type::Array(_) | Type::Tuple(_))
-                    && self.implements_trait(&receiver, CLONE_TRAIT, &[])
+                    && (proven_structural || matches!(receiver, Type::Array(_) | Type::Tuple(_)))
                 {
                     if !args.is_empty() {
                         self.error(
@@ -7793,21 +7813,24 @@ impl<'a> Checker<'a> {
                     if never {
                         return Type::Never;
                     }
-                    self.access_facts
-                        .structural_clones
-                        .insert(crate::mutability::expr_id(expr));
-                    self.method_calls.insert(
-                        expression_site(self.current_function.as_deref(), expr),
-                        "$vm::structural_clone".to_owned(),
-                    );
-                    return receiver;
+                    return self.composed_clone(expr, &receiver);
                 }
                 let expected = match method.as_str() {
                     "expect" | "append" | "prepend" => 1,
                     "len" | "to_int" | "to_uint" | "to_float" | "to_bool" | "to_char"
                     | "to_str" | "error_kind" | "unwrap" | "empty_like" => 0,
                     _ => {
-                        self.error("E1002", format!("unknown method `{method}()`"), expr.span());
+                        let mut diagnostic = Diagnostic::new(
+                            "E1002",
+                            format!("unknown method `{method}()`"),
+                            expr.span().cloned().or_else(|| self.location.clone()),
+                        );
+                        if method == "clone"
+                            && let Some(help) = self.clone_help(&receiver)
+                        {
+                            diagnostic = diagnostic.help(help);
+                        }
+                        self.diagnostics.push(diagnostic);
                         return Type::Poison;
                     }
                 };

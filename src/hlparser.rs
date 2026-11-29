@@ -5,10 +5,10 @@
 //! `parse_program` is a convenience API that returns the first error. Parsing does
 //! not resolve module names or establish type and mutation contracts.
 use crate::ast::{
-    BinOp, BindingPattern, Block, CallArgument, ClosureCapture, Expr, ExtendDecl, ExtensionMethod,
-    FallbackKind, ForClause, FunctionDecl, InlineMode, Item, MatchArm, MatchPattern, Param,
-    Program, Stmt, StringPart, StructField, TraitBound, TraitDecl, TraitMethod, TypeAnnotation,
-    TypeKind, TypeParameter, UnOp, UseDecl, VarType, Visibility,
+    BinOp, BindingPattern, Block, CallArgument, ClosureCapture, DERIVE_CLONE_METHOD, Expr,
+    ExtendDecl, ExtensionMethod, FallbackKind, ForClause, FunctionDecl, InlineMode, Item, MatchArm,
+    MatchPattern, Param, Program, Stmt, StringPart, StructField, TraitBound, TraitDecl,
+    TraitMethod, TypeAnnotation, TypeKind, TypeParameter, UnOp, UseDecl, VarType, Visibility,
 };
 use crate::diagnostic::{Diagnostic, SourceFile, SourceSpan};
 use crate::lexer::{InterpolationToken, InterpolationTokenPart, SpannedToken, Token};
@@ -987,7 +987,54 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// The method that `extend Target with Trait;` asks the compiler to write,
+    /// a field-by-field `clone`. The checker rejects other traits.
+    fn derived_method(
+        &mut self,
+        type_params: &[TypeParameter],
+        target: &TypeAnnotation,
+        start: usize,
+    ) -> ExtensionMethod {
+        let span = self.location(start);
+        let located = |expr| match &span {
+            Some(span) => Expr::Located(span.clone(), Box::new(expr)),
+            None => expr,
+        };
+        let body = located(Expr::MethodCall(
+            Box::new(located(Expr::Ident("self".to_owned()))),
+            DERIVE_CLONE_METHOD.to_owned(),
+            Vec::new(),
+        ));
+        ExtensionMethod {
+            name: "clone".to_owned(),
+            mutating_receiver: false,
+            function: FunctionDecl {
+                name: String::new(),
+                owner: None,
+                visibility: Visibility::Private,
+                comptime: false,
+                asynchronous: false,
+                propagate: false,
+                inline: InlineMode::Auto,
+                type_params: type_params.to_vec(),
+                params: vec![Param {
+                    name: "self".to_owned(),
+                    ty: Some(target.clone()),
+                    default: None,
+                    visibility: Visibility::Private,
+                }],
+                result_type: Some(target.clone()),
+                result_span: span,
+                body: Block {
+                    stmts: Vec::new(),
+                    tail: Some(Box::new(body)),
+                },
+            },
+        }
+    }
+
     fn parse_extend_decl_body(&mut self, comptime: bool) -> Result<Item, HlParseError> {
+        let start = self.pos;
         self.expect_context_ident("extend")?;
         self.type_parameters.push(HashSet::new());
         let parsed =
@@ -1007,6 +1054,18 @@ impl<'a> Parser<'a> {
                 } else {
                     (None, Vec::new())
                 };
+                if trait_name.is_some() && self.peek() == Some(&Token::Semi) {
+                    self.advance();
+                    let method = self.derived_method(&type_params, &target, start);
+                    return Ok(Item::Extend(ExtendDecl {
+                        type_params,
+                        target,
+                        trait_name,
+                        trait_arguments,
+                        comptime,
+                        methods: vec![method],
+                    }));
+                }
                 self.expect(&Token::LBrace)?;
                 let mut methods = Vec::new();
                 while self.peek() != Some(&Token::RBrace) {

@@ -10,7 +10,7 @@ use super::*;
 
 /// Spells the opaque type standing for a type parameter while its template is
 /// probed. Source code cannot name it.
-const PARAMETER_MARK: &str = "$parameter::";
+pub(super) const PARAMETER_MARK: &str = "$parameter::";
 
 /// A use of a trait bound by one expression of a generic function.
 #[derive(Clone)]
@@ -51,12 +51,16 @@ impl<'a> Checker<'a> {
         function: &FunctionDecl,
         function_modules: &HashMap<String, String>,
     ) {
-        if function.comptime
-            || function
-                .type_params
-                .iter()
-                .all(|parameter| parameter.bounds.is_empty())
-        {
+        // A derived method proves its fields here, with or without bounds.
+        let derived = matches!(
+            function.body.tail.as_deref().map(Expr::node),
+            Some(Expr::MethodCall(_, method, _)) if method == DERIVE_CLONE_METHOD
+        );
+        let bounded = function
+            .type_params
+            .iter()
+            .any(|parameter| !parameter.bounds.is_empty());
+        if function.comptime || !(bounded || derived) {
             return;
         }
         let diagnostics = self.diagnostics.len();
@@ -78,6 +82,7 @@ impl<'a> Checker<'a> {
         }
         isolated!(
             method_calls,
+            clone_plans,
             iteration_calls,
             call_specializations,
             struct_call_specializations,
@@ -105,6 +110,7 @@ impl<'a> Checker<'a> {
         self.access_facts.symbol_names = symbol_names;
         self.globals = globals;
         self.diagnostics.truncate(diagnostics);
+        self.diagnostics.append(&mut self.probe_diagnostics);
     }
 
     /// The opaque type of a type parameter of the probed template.
@@ -116,7 +122,7 @@ impl<'a> Checker<'a> {
             .then(|| Type::Named(format!("{PARAMETER_MARK}{name}")))
     }
 
-    fn probed_parameter(&self, ty: &Type) -> Option<&TypeParameter> {
+    pub(super) fn probed_parameter(&self, ty: &Type) -> Option<&TypeParameter> {
         let Type::Named(symbol) = ty else {
             return None;
         };

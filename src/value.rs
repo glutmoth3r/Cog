@@ -1527,6 +1527,28 @@ impl RecordValue {
         }
     }
 
+    /// Builds another record with this record's nominal identity and field
+    /// contracts, which `fields` must already satisfy.
+    pub(crate) fn try_with_fields_like(
+        &self,
+        fields: HashMap<String, Value>,
+    ) -> Result<Self, RuntimeError> {
+        let source = self
+            .field_types
+            .try_borrow()
+            .map_err(|_| RuntimeError::InvalidArgument { op: "clone" })?;
+        let mut field_types = HashMap::new();
+        field_types
+            .try_reserve(source.len())
+            .map_err(|_| RuntimeError::ResourceLimit { resource: "clone" })?;
+        field_types.extend(source.iter().map(|(name, ty)| (name.clone(), ty.clone())));
+        Ok(Self {
+            fields: RefCell::new(fields),
+            nominal: self.nominal.clone(),
+            field_types: RefCell::new(field_types),
+        })
+    }
+
     pub fn runtime_type(&self) -> RuntimeType {
         self.nominal
             .clone()

@@ -1902,6 +1902,7 @@ fn native_result_flow(
             first_argument.normal_types
                 & (TYPE_INT
                     | TYPE_UINT
+                    | TYPE_BIGINT
                     | TYPE_FLOAT
                     | TYPE_BOOL
                     | TYPE_CHAR

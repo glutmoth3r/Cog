@@ -157,12 +157,46 @@ does not permit a nullable value at a nonnullable return.
   alias is visible through the others; `const` restricts mutation through its path.
 
 Contracts collection_01..12, `collection_error_elements_use_the_error_nominal_type`,
-tuple_01..03, and clone_01..02 are active regressions. `.clone()` creates independent
-array and tuple containers and recursively clones supported primitive/nested
-container elements. It preserves array and tuple type contracts. Custom nominal
-`Clone` implementations work as generic values, but composing them into automatic
-cloning of arrays or tuples is outside the Beta contract. Repeated nested references
-inside a cloned graph remain aliases of the same independent copied object.
+tuple_01..03, and clone_01..02 are active regressions. `.clone()` follows the
+[composed clone](#implemented-composed-and-derived-clone) contract and preserves
+array and tuple type contracts.
+
+## Implemented: composed and derived `Clone`
+
+- The compiler is the only implementation of `clone::Clone` for arrays and tuples.
+  An array, tuple, or nilable type is `Clone` when its parts are, either directly
+  or through a bound.
+- The method name `clone` is reserved on arrays and tuples. `Clone`
+  implementations, and any other trait or inherent extension declaring `clone`,
+  are rejected for these targets, including nilable forms, aliases, and computed
+  types.
+- `extend Struct with Clone;` derives a field-wise method. It is accepted only in
+  the struct's module, every field type must be `Clone`, and a generic derive is
+  checked from its declared bounds even when it is not instantiated. Nothing is
+  derived implicitly, and no other trait can be derived.
+- Each part that is not a primitive or a container is copied by the method of the
+  implementation proving it `Clone`, never by name alone. Generic implementations
+  are specialized for the part.
+- One traversal copies all containers of one value (including the fields of one
+  derived struct) with one identity memo and a depth budget of 64. A shared
+  container is copied once and stays shared. Cycles and excess depth are
+  `ResourceLimit` Errors. The traversal finishes, and releases every borrow of the
+  source, before the first implementation runs.
+- The memo does not cross an implementation call. A derived or written `clone` of
+  a part starts its own traversal, so a container shared between two such parts,
+  or between one and the enclosing value, is copied by each.
+- Implementations then run left to right, depth first, once per position of the
+  copy. `nil` and Errors already in the source are kept without a call. A returned
+  Error stays at its position. A propagating return discards the partial copy and
+  reaches the lexical handler or the caller, as for an ordinary call.
+- Mutation analysis applies the effects of the selected methods and makes the
+  result alias whatever they return. `Clone` alone never proves a fresh result.
+- Recursion through implementations or derived structs is ordinary recursion,
+  bounded by the call stack limit.
+- VM, JIT, and native AOT run the same bytecode. The traversal is a compiler-private
+  native and needs no new instruction or artifact format. WASI rejects it, so it
+  supports only a direct or nilable call of one implementation. Compile-time code
+  cannot call implementations.
 
 ## Current limitations: fixed-size arrays and trait associated types
 
@@ -449,10 +483,9 @@ through the standard trait implementations in the same way. Calls on receivers
 that are not a bare (optionally nilable) type parameter resolve by name on the
 specialized type.
 
-The `clone`, `eq`, and `ord` standard modules provide core traits. Structural clone
-is intrinsic for arrays and tuples whose leaves are supported primitive values or
-nested cloneable containers. Other types can implement `Clone` for generic use, but
-their custom implementations are not automatically composed through arrays/tuples.
+The `clone`, `eq`, and `ord` standard modules provide core traits. `Clone` of
+arrays and tuples is intrinsic and [composes](#implemented-composed-and-derived-clone)
+the implementations of their parts.
 
 The `iter` module defines `IntoIterator[Iter, Item]` and `Iterator[Item]` for
 statically dispatched user-defined `for` iteration. Implementations may target

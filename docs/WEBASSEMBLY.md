@@ -58,6 +58,9 @@ fields:
   defaults, field reads and writes, methods, `when value is Struct`, and `==`
   through an `eq::Eq` implementation.
 - Errors stored in elements and fields stay values at that position.
+- `.clone()` of an array or tuple and a [derived `Clone`](LANGUAGE.md#cloning)
+  are unsupported. Calling one written `Clone` implementation works, including
+  through a trait bound.
 - Text conversion matches the VM, including `ResourceLimit` (`render depth`) for
   cyclic or very deeply nested values.
 

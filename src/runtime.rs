@@ -9,7 +9,7 @@ use crate::error::RuntimeError;
 use crate::heap::HeapRef;
 use crate::value::{IteratorValue, Value};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -21,6 +21,7 @@ use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub(crate) mod async_io;
+pub(crate) mod clone;
 mod fs;
 mod host;
 mod json;
@@ -485,6 +486,9 @@ pub(crate) fn find(name: &str) -> Option<&'static NativeFunction> {
     if name == STRUCTURAL_CLONE.name {
         return Some(&STRUCTURAL_CLONE);
     }
+    if name == CLONE_COLLECT.name {
+        return Some(&CLONE_COLLECT);
+    }
     if name == ITERATOR_NEW.name {
         return Some(&ITERATOR_NEW);
     }
@@ -593,6 +597,13 @@ static STRUCTURAL_CLONE: NativeFunction = NativeFunction {
     parameters: &[Any],
     result: Any,
     invoke: structural_clone,
+};
+
+static CLONE_COLLECT: NativeFunction = NativeFunction {
+    name: "$vm::clone_collect",
+    parameters: &[Any, Str],
+    result: Array,
+    invoke: clone_collect,
 };
 
 static BYTES_LITERAL: NativeFunction = NativeFunction {
@@ -713,64 +724,16 @@ pub(crate) fn structural_clone_import() -> NativeImport {
     NativeImport(NativeCode::Builtin(&STRUCTURAL_CLONE))
 }
 
-fn structural_clone(_: &mut RuntimeContext<'_>, args: &[Value]) -> Result<Value, RuntimeError> {
-    let mut active = HashSet::new();
-    let mut copies = HashMap::new();
-    clone_value(&args[0], &mut active, &mut copies, 0)
+pub(crate) fn clone_collect_import() -> NativeImport {
+    NativeImport(NativeCode::Builtin(&CLONE_COLLECT))
 }
 
-fn clone_value(
-    value: &Value,
-    active: &mut HashSet<usize>,
-    copies: &mut HashMap<usize, Value>,
-    depth: usize,
-) -> Result<Value, RuntimeError> {
-    match value {
-        Value::Array(array) => {
-            let identity = array.identity();
-            if let Some(copy) = copies.get(&identity) {
-                return Ok(copy.clone());
-            }
-            active
-                .try_reserve(1)
-                .map_err(|_| RuntimeError::ResourceLimit { resource: "clone" })?;
-            if depth >= 64 || !active.insert(identity) {
-                return Err(RuntimeError::ResourceLimit { resource: "clone" });
-            }
-            let result = (|| {
-                let source = array
-                    .try_borrow()
-                    .map_err(|_| RuntimeError::InvalidArgument { op: "clone" })?;
-                let mut values = Vec::new();
-                values
-                    .try_reserve_exact(source.len())
-                    .map_err(|_| RuntimeError::ResourceLimit { resource: "clone" })?;
-                for item in source.iter() {
-                    values.push(clone_value(item, active, copies, depth + 1)?);
-                }
-                drop(source);
-                let copy = array.try_with_values_like(values)?;
-                Ok(Value::Array(HeapRef::try_new(copy)?))
-            })();
-            active.remove(&identity);
-            if let Ok(copy) = &result {
-                copies
-                    .try_reserve(1)
-                    .map_err(|_| RuntimeError::ResourceLimit { resource: "clone" })?;
-                copies.insert(identity, copy.clone());
-            }
-            result
-        }
-        Value::Int(_)
-        | Value::UInt(_)
-        | Value::Float(_)
-        | Value::Bool(_)
-        | Value::Char(_)
-        | Value::Nil
-        | Value::Str(_)
-        | Value::Error(_) => Ok(value.clone()),
-        _ => Err(RuntimeError::TypeMismatch { op: "clone" }),
-    }
+fn structural_clone(_: &mut RuntimeContext<'_>, args: &[Value]) -> Result<Value, RuntimeError> {
+    clone::structural(&args[0])
+}
+
+fn clone_collect(_: &mut RuntimeContext<'_>, args: &[Value]) -> Result<Value, RuntimeError> {
+    clone::clone_collect(&args[0], string(&args[1]))
 }
 
 fn merge_cleanup_error(_: &mut RuntimeContext<'_>, args: &[Value]) -> Result<Value, RuntimeError> {
