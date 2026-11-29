@@ -447,10 +447,10 @@ its value is an Error that no pattern covers. Like an `if` with an Error conditi
 a value `match` yields that Error, while a statement returns it or enters the `catch`.
 Assignments in every arm can therefore prove a variable after a statement `match`,
 but the unmatched Error path of a value `match` contributes no proof. An Error in a
-guard also leaves the `match` without running an arm and execution continues, so a
-guarded `match` proves only what holds on that path too, and a function cannot end in a
-guarded `match` statement whose arms all return. A partial `when` continues when its
-pattern does not match, including when its value is an Error.
+pattern guard of a `match` or `when` follows the same rule: a statement returns it or
+enters the `catch`, so a function can end in a guarded `match` statement whose arms all
+return, while a value yields the Error and continues. A partial `when` continues when
+its pattern does not match, including when its value is an Error.
 
 A variable captured by a closure with `[var name]`, and a mutable global, lose their
 proofs at every call, including the calls made by `==` on structs and by custom
@@ -724,6 +724,10 @@ pattern branch. `match value { Pattern [if guard] => result, ... }` selects amon
 arms and requires exhaustive coverage under the current checker; use `_` when
 the scrutinee remains dynamic. Both evaluate the scrutinee once and share pattern
 semantics. Arms may contain blocks or expressions and can return a value.
+
+An Error in a guard runs no arm. A `match` or `when` statement then returns the Error
+from the function or enters the enclosing `catch`; used as a value, it is that Error.
+See [Errors](ERRORS.md).
 
 Patterns support `_`, primitive int/uint/bigint/float/bool/char/str/nil types, the
 byte-buffer type `bytes`, declared enum and non-generic struct types, character and string literals, and variants. A character literal matches

@@ -308,7 +308,7 @@ fn an_error_that_skips_every_branch_leaves_no_proof() {
                 {VALUE_MATCH}
                 show(a);
                 var b: int? = nil;
-                match 0 {{ _ if broken() => {{ b = 1; }}, _ => {{ b = 2; }} }}
+                const skipped = match 0 {{ _ if broken() => {{ b = 1; }}, _ => {{ b = 2; }} }};
                 show(b);
                 var c: int? = nil;
                 const unused = if broken() {{ c = 1; 1 }} else {{ c = 2; 2 }};
@@ -325,7 +325,7 @@ fn an_error_that_skips_every_branch_leaves_no_proof() {
     for body in [
         format!("fn f(s: State) -> int {{ var x: int? = nil; {VALUE_MATCH} x }}"),
         "fn f() -> int { var x: int? = nil;
-            match 0 { _ if broken() => { x = 1; }, _ => { x = 2; } } x }"
+            const y = match 0 { _ if broken() => { x = 1; }, _ => { x = 2; } }; x }"
             .into(),
         "fn f(c: bool) -> int { var x: int? = nil;
             const y = if c { x = 1; 1 } else { x = 2; 2 }; x }"
@@ -440,7 +440,7 @@ fn an_error_that_passes_diverging_branches_is_not_unreachable() {
     for body in [
         "const ignored = if broken() { return 0; } else { return 0; };",
         "const ignored = match lost() { State::Idle => { return 0; }, State::Busy(j) => { return j; } };",
-        "match 0 { _ if broken() => { return 0; }, _ => { return 0; } }",
+        "const ignored = match 0 { _ if broken() => { return 0; }, _ => { return 0; } };",
         "const ignored = match 0 { _ => if broken() { return 0; } else { return 0; } };",
         "const ignored = false && (match 0 { _ => { return 0; } });",
         "const ignored = true || (match 0 { _ => { return 0; } });",

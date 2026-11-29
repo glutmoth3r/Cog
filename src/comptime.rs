@@ -3477,13 +3477,7 @@ fn eval_comptime_block(
         if statement
             && matches!(
                 tail.node(),
-                Expr::If { .. }
-                    | Expr::Block(_)
-                    | Expr::Try { .. }
-                    | Expr::Match {
-                        exhaustive: true,
-                        ..
-                    }
+                Expr::If { .. } | Expr::Block(_) | Expr::Try { .. } | Expr::Match { .. }
             )
         {
             let exit = eval_comptime_statement_expr(tail, &values, context, depth + 1, call_depth)?;
@@ -3885,6 +3879,7 @@ fn eval_match(
             match eval_expr(guard, &scope, context, depth, call_depth)? {
                 ComptimeValue::Bool(true) => {}
                 ComptimeValue::Bool(false) => continue,
+                // A statement leaves with it, and a value is that Error.
                 ComptimeValue::Error(error) => {
                     return Ok(BlockExit::Return(ComptimeValue::Error(error)));
                 }

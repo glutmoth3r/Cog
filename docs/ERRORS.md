@@ -93,9 +93,14 @@ An exhaustive `match` treats an Error that none of its arms matches like such a
 condition. A `match` statement runs no arm, and the surrounding lexical handler
 receives the Error; without one it returns from the function after cleanup. A `match`
 used as a value is that Error, as is an `if` used as a value whose condition is an
-Error. A `when` that does not match an Error runs its `else` branch, or nothing. An
-Error in a pattern guard leaves a `match` or `when` without running an arm, and the
-`match` or `when` is that Error.
+Error. A `when` that does not match an Error runs its `else` branch, or nothing.
+
+An Error in a pattern guard is treated like such a condition in both `match` and
+`when`. No arm runs. A statement passes the Error to the surrounding lexical handler,
+or returns it from the function after cleanup, and a `match` or `when` used as a value
+is that Error. A function's tail expression is used as a value, so its Error is the
+function result. The arm tails of a `when` are values too: a nested `when ... if guard`
+that ends an arm of a `when` is that Error, as a nested `if` is.
 
 A normal aggregate may contain an Error component: `[1 / 0, 7]` outside try is a
 normal array. Reading/using the first component observes Error; the whole array

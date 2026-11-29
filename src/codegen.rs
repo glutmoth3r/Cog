@@ -1031,7 +1031,7 @@ struct Codegen<'a> {
     active_defers: Vec<Deferred>,
     error_handler: Option<ErrorHandler>,
     observed_propagation_call: Option<crate::analysis::CallSite>,
-    // The exhaustive `match` being emitted as a statement.
+    // The `match` or `when` being emitted as a statement.
     statement_match: Option<usize>,
     // Snapshot normal result or primary Error while executing exited cleanup.
     cleanup_primary: Option<usize>,
@@ -4915,10 +4915,10 @@ impl<'a> Codegen<'a> {
                     }
                     if let Some(guard) = &arm.guard {
                         self.compile_expr(guard, scopes)?;
-                        self.validate_condition(scopes, Some(end))?;
+                        self.validate_condition(scopes, (!statement).then_some(end))?;
                         self.out.jump(Instruction::JumpIfFalse(0), next);
                     }
-                    if statement {
+                    if statement && *exhaustive {
                         self.compile_block_with_deferred(
                             &arm.body,
                             scopes,
@@ -5035,13 +5035,7 @@ impl<'a> Codegen<'a> {
                 catch_block,
             } => self.compile_try(body, catch_name, catch_block, scopes, false)?,
             _ => {
-                if matches!(
-                    expr.node(),
-                    Expr::Match {
-                        exhaustive: true,
-                        ..
-                    }
-                ) {
+                if matches!(expr.node(), Expr::Match { .. }) {
                     self.statement_match = Some(crate::mutability::expr_id(expr));
                 }
                 self.compile_expr(expr, scopes)?;

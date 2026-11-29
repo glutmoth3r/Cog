@@ -7786,8 +7786,7 @@ impl<'a> Checker<'a> {
                 exhaustive,
             } => {
                 let actual = self.inspected(|checker| checker.expr(value));
-                // Only an exhaustive `match` is emitted as a statement.
-                let statement = *exhaustive && !self.error_continues(expr);
+                let statement = !self.error_continues(expr);
                 // Whether an Error can run no arm and continue after the match.
                 let mut error_continues = false;
                 let mut result = None;
@@ -7944,8 +7943,9 @@ impl<'a> Checker<'a> {
                     let mut guard_rejected = None;
                     if let Some(guard) = &arm.guard {
                         let (_, true_flow, false_flow) = self.condition(guard);
-                        // A guard Error leaves the match without running an arm.
-                        if arm_reachable && !matches!(guard.node(), Expr::Bool(_)) {
+                        // A guard Error runs no arm. A statement leaves with it,
+                        // and a value is that Error and continues.
+                        if arm_reachable && !statement && !matches!(guard.node(), Expr::Bool(_)) {
                             error_continues = self.handlers == 0;
                             normal_exits.push(Self::condition_error_flow(
                                 guard,
@@ -7960,7 +7960,8 @@ impl<'a> Checker<'a> {
                     if !used {
                         self.discard_tail(&arm.body);
                     }
-                    if statement {
+                    // The arm tails of a partial `when` are values.
+                    if statement && *exhaustive {
                         self.statement_tail(&arm.body);
                     }
                     let ty = self.block_expecting(&arm.body, hint.as_ref());
@@ -8238,10 +8239,20 @@ impl<'a> Checker<'a> {
     fn call(&mut self, name: &str, args: &[CallArgument], expr: &Expr) -> Type {
         let before = self.diagnostics.len();
         let hints = self.argument_hints(name, args);
+        let inspects_error = self.inspects_error(name);
         let actual: Vec<_> = args
             .iter()
             .zip(&hints)
-            .map(|(arg, hint)| self.expr_with_expected_result(&arg.value, hint.as_ref()))
+            .map(|(arg, hint)| {
+                let check = |checker: &mut Self| {
+                    checker.expr_with_expected_result(&arg.value, hint.as_ref())
+                };
+                if inspects_error {
+                    self.inspected(check)
+                } else {
+                    check(self)
+                }
+            })
             .collect();
         let poisoned = actual.contains(&Type::Poison);
         let never = actual.contains(&Type::Never);
@@ -8253,6 +8264,15 @@ impl<'a> Checker<'a> {
         } else {
             result
         }
+    }
+
+    /// Whether a callee receives an Error argument before any handler does.
+    fn inspects_error(&mut self, name: &str) -> bool {
+        // Checking the call reports an unresolved name.
+        let diagnostics = self.diagnostics.len();
+        let resolved = self.resolve(name, None);
+        self.diagnostics.truncate(diagnostics);
+        matches!(resolved.as_deref(), Some("err::kind" | "err::message"))
     }
 
     /// Report a builtin or native argument of the wrong type.

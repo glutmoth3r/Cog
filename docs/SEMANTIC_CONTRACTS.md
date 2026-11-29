@@ -115,10 +115,12 @@ summaries are not available. A parameter or field default is checked without the
 facts of other code, and a match guard prevents a pattern from narrowing a global
 or captured scrutinee that the guard may rebind. The paths on which an Error skips
 every branch join the others when execution continues: an unmatched Error scrutinee
-of a value `match`, an Error guard, and an Error condition of a value `if`, even when
-all branches return. An exhaustive statement `match` instead passes its unmatched
-Error to the enclosing `catch` or returns it, as a statement `if` does. Assignments
-in every normally completing arm therefore prove a binding after the statement.
+or an Error guard of a value `match` or `when`, and an Error condition of a value
+`if`, even when all branches return. An exhaustive statement `match` instead passes
+its unmatched Error to the enclosing `catch` or returns it, as a statement `if` does,
+and so does every statement `match` or `when` with a guard Error. Assignments in
+every normally completing arm of an exhaustive statement therefore prove a binding
+after it. The argument of `err::kind` and `err::message` is a value even inside `try`.
 Fields and elements are never narrowed. Global types converge precisely, with each
 repeated analysis charged to the specialization budget.
 Conditional/match joins retain only facts common to every normally reachable exit;
