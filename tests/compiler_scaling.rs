@@ -225,6 +225,23 @@ fn long_integer_literals_keep_their_exact_signed_values() {
     );
 }
 
+/// An unoptimized lexer once took one stack frame per `_` in a literal.
+#[test]
+fn many_digit_separators_do_not_overflow_the_stack() {
+    let separated = "_0".repeat(20_000);
+    let output = run(&format!(
+        r#"
+        fn main() {{
+            io::println(0{separated}7);
+            io::println(0x0{separated}f);
+            io::println(0{separated}1.5{separated}e0{separated}1);
+            io::println(1{separated} > 0);
+        }}
+        "#
+    ));
+    assert_eq!(output, "7\n15\n15\ntrue\n");
+}
+
 #[test]
 fn large_bigint_constant_chains_are_computed_at_run_time() {
     let mut body = String::from("const a0: bigint = 99999999999999999999;\n");

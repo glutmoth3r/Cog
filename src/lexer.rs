@@ -184,6 +184,62 @@ fn parse_float(lex: &mut logos::Lexer<Token>) -> Result<f64, LexError> {
         .map_err(|_| LexError::InvalidFloat(raw.to_owned()))
 }
 
+/// The end and the digit count of the digits at `start`, with at most one `_`
+/// between two of them.
+fn separated_digits(bytes: &[u8], start: usize, digit: fn(&u8) -> bool) -> (usize, usize) {
+    let (mut end, mut count) = (start, 0);
+    loop {
+        let next = end + usize::from(count > 0 && bytes.get(end) == Some(&b'_'));
+        if !bytes.get(next).is_some_and(digit) {
+            return (end, count);
+        }
+        end = next + 1;
+        count += 1;
+    }
+}
+
+/// Scans the numeric literal which begins with the matched digit. A token rule
+/// for the separators would make an unoptimized lexer take one stack frame per
+/// `_`, so they are consumed here.
+fn parse_number(lex: &mut logos::Lexer<Token>) -> Result<Token, LexError> {
+    let bytes = &lex.source().as_bytes()[lex.span().start..];
+    if matches!(bytes, [b'0', b'x' | b'X', ..]) {
+        let (end, count) = separated_digits(bytes, 2, u8::is_ascii_hexdigit);
+        if count > 0 {
+            lex.bump(end - 1);
+            // Sixteen hexadecimal digits are the most that always fit.
+            return if count > 16 {
+                parse_bigint(lex).map(Token::BigInt)
+            } else {
+                parse_int(lex).map(Token::Int)
+            };
+        }
+    }
+    let (mut end, count) = separated_digits(bytes, 0, u8::is_ascii_digit);
+    let mut float = false;
+    if bytes.get(end) == Some(&b'.') {
+        let (fraction, digits) = separated_digits(bytes, end + 1, u8::is_ascii_digit);
+        if digits > 0 {
+            (end, float) = (fraction, true);
+        }
+    }
+    if matches!(bytes.get(end), Some(b'e' | b'E')) {
+        let sign = usize::from(matches!(bytes.get(end + 1), Some(b'+' | b'-')));
+        let (exponent, digits) = separated_digits(bytes, end + 1 + sign, u8::is_ascii_digit);
+        if digits > 0 {
+            (end, float) = (exponent, true);
+        }
+    }
+    lex.bump(end - 1);
+    if float {
+        parse_float(lex).map(Token::Float)
+    } else if count > 19 {
+        parse_bigint(lex).map(Token::BigInt)
+    } else {
+        parse_int(lex).map(Token::Int)
+    }
+}
+
 #[derive(Logos, Debug, Clone, PartialEq)]
 #[logos(error = LexError)]
 #[logos(extras = LexContext)]
@@ -191,19 +247,12 @@ fn parse_float(lex: &mut logos::Lexer<Token>) -> Result<f64, LexError> {
 #[logos(skip(r"//[^\n]*", allow_greedy = true))]
 #[logos(skip r"/\*([^*]|\*[^/])*\*/")]
 pub enum Token {
-    /// Inserted by recovery, never produced by a valid token rule.
+    /// Inserted by recovery, never produced by a valid token rule. Its rule
+    /// produces the numeric tokens below.
+    #[regex(r"[0-9]", parse_number)]
     Invalid,
-    #[regex(r"[0-9](?:_?[0-9])*(?:\.[0-9](?:_?[0-9])*(?:[eE][+-]?[0-9](?:_?[0-9])*)?|[eE][+-]?[0-9](?:_?[0-9])*)", parse_float)]
     Float(f64),
-
-    #[allow(unknown_lints, clippy::duplicated_attributes)]
-    #[regex(r"0[xX][0-9A-Fa-f](?:_?[0-9A-Fa-f])*", parse_int)]
-    #[regex(r"[0-9](?:_?[0-9])*", parse_int)]
     Int(u64),
-
-    #[allow(unknown_lints, clippy::duplicated_attributes)]
-    #[regex(r"0[xX][0-9A-Fa-f](?:_?[0-9A-Fa-f]){16,}", parse_bigint)]
-    #[regex(r"[0-9](?:_?[0-9]){19,}", parse_bigint)]
     BigInt(BigInt),
 
     #[regex(r#""([^"\\]|\\.)*""#, unescape_string)]
@@ -564,6 +613,69 @@ pub fn tokenize(source: &str) -> Result<Vec<SpannedToken>, (LexError, usize)> {
 
 #[cfg(test)]
 mod tests {
+    /// The numeric token rules as patterns, which short inputs can still use.
+    #[derive(Logos, Debug)]
+    enum Numbers {
+        #[regex(
+            r"[0-9](?:_?[0-9])*(?:\.[0-9](?:_?[0-9])*(?:[eE][+-]?[0-9](?:_?[0-9])*)?|[eE][+-]?[0-9](?:_?[0-9])*)"
+        )]
+        Float,
+        #[regex(r"0[xX][0-9A-Fa-f](?:_?[0-9A-Fa-f])*")]
+        #[regex(r"[0-9](?:_?[0-9])*")]
+        Int,
+        #[regex(r"0[xX][0-9A-Fa-f](?:_?[0-9A-Fa-f]){16,}")]
+        #[regex(r"[0-9](?:_?[0-9]){19,}")]
+        BigInt,
+    }
+
+    #[test]
+    fn numeric_literals_end_where_their_patterns_do() {
+        let check = |source: &str| {
+            let mut expected = Numbers::lexer(source);
+            let kind = expected.next().expect("a token").expect("a number");
+            let mut actual = Token::lexer(source);
+            let token = actual.next().expect("a token");
+            assert_eq!(actual.span(), expected.span(), "{source:?}");
+            let same = matches!(
+                (&kind, &token),
+                (Numbers::Float, Ok(Token::Float(_)))
+                    | (Numbers::Int, Ok(Token::Int(_)))
+                    | (Numbers::BigInt, Ok(Token::BigInt(_)))
+            );
+            assert!(same, "{source:?}: {kind:?} became {token:?}");
+        };
+        const ALPHABET: &[u8] = b"019_.eE+-xXaF";
+        for length in 0..5 {
+            for index in 0..ALPHABET.len().pow(length) {
+                let mut rest = index;
+                for first in ["0", "7"] {
+                    let mut source = first.to_owned();
+                    for _ in 0..length {
+                        source.push(ALPHABET[rest % ALPHABET.len()] as char);
+                        rest /= ALPHABET.len();
+                    }
+                    check(&source);
+                    rest = index;
+                }
+            }
+        }
+        for digits in 15..23 {
+            for separator in ["", "_"] {
+                let body = vec!["1"; digits].join(separator);
+                for source in [
+                    body.clone(),
+                    format!("{body}_"),
+                    format!("0x{body}"),
+                    format!("0X{body}__1"),
+                    format!("{body}.{body}e-{body}"),
+                ] {
+                    // An exponent this long is still one literal.
+                    check(&source);
+                }
+            }
+        }
+    }
+
     #[test]
     fn shebang_preserves_source_offsets_and_only_skips_the_first_line() {
         for header in [
