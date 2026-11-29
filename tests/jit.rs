@@ -2464,3 +2464,237 @@ fn resource_limits_keep_nested_and_closure_calls_in_the_vm() {
     assert_eq!(run(true), vm);
     assert!(!profile.exists(), "limited runs must not enable the JIT");
 }
+
+#[test]
+fn jit_reads_struct_fields_through_constant_keys() {
+    // Reading the string and nested record fields roots a value on every
+    // iteration, so the longer run also crosses the native root capacity.
+    assert_jit_matches_vm_computed(
+        r#"
+        @!include("std") use io;
+        struct Inner { w: int }
+        struct P { x: int, y: int, name: str, inner: Inner }
+        fn work(p: P, n: int) -> int {
+            var i = 0;
+            var sum = 0;
+            while i < n {
+                const inner = p.inner;
+                const name = p.name;
+                sum += p.x * p.x + p.y + inner.w + name.len();
+                i += 1;
+            }
+            sum
+        }
+        fn main() {
+            io::println(work(P(3, 4, "ab", Inner(5)), 6000));
+            io::println(work(P(1, 2, "abc", Inner(7)), 90000));
+        }
+        "#,
+        "record-fields",
+    );
+}
+
+#[test]
+fn jit_constant_strings_keep_values_and_effect_order() {
+    assert_jit_matches_vm_computed(
+        r#"
+        @!include("std") use io;
+        fn work(n: int) -> str {
+            var i = 0;
+            var last = "none";
+            var previous = "none";
+            var width = 0;
+            while i < n {
+                previous = last;
+                last = if i % 2 == 0 { "even" } else { "odd" };
+                width += "four".len() + last.len();
+                if i % 1000 == 999 {
+                    io::println("tick");
+                    io::println(previous);
+                    io::println(last);
+                }
+                i += 1;
+            }
+            io::println(width);
+            last
+        }
+        fn main() { io::println(work(6000)); }
+        "#,
+        "constant-strings",
+    );
+}
+
+#[test]
+fn jit_record_field_errors_match_vm_traces() {
+    // A missing field of a dynamic record and an Error stored in a field reach
+    // the same diagnostic after hot native reads.
+    assert_jit_matches_vm_with_diagnostics(
+        r#"
+        @!include("std") use io; use json;
+        fn work(first, second, n: int) -> int {
+            var i = 0;
+            var sum = 0;
+            while i < n {
+                const source = if i < n - 10 { first } else { second };
+                sum += source["a"] as int;
+                i += 1;
+            }
+            sum
+        }
+        fn main() -> nil {
+            const first = json::parse("{\"a\": 1}")!!;
+            const second = json::parse("{\"b\": 2}")!!;
+            io::println(work(first, first, 6000)!!);
+            io::println(work(first, second, 6000)!!);
+        }
+        "#,
+        "missing-field",
+    );
+    assert_jit_matches_vm_with_diagnostics(
+        r#"
+        @!include("std") use io;
+        struct Holder { value: int }
+        fn work(good: Holder, bad: Holder, n: int) -> int {
+            var i = 0;
+            var sum = 0;
+            while i < n {
+                const holder = if i < n - 10 { good } else { bad };
+                sum += holder.value;
+                i += 1;
+            }
+            sum
+        }
+        fn main() -> nil {
+            const good = Holder(1);
+            const bad = Holder(1 / 0);
+            io::println(work(good, good, 6000)!!);
+            io::println(work(good, bad, 6000)!!);
+        }
+        "#,
+        "stored-field-error",
+    );
+}
+
+#[test]
+fn jit_for_each_matches_vm_for_arrays_strings_and_control_flow() {
+    // The longer run roots one string per item and so crosses the native root
+    // capacity. Several loops compete for the compile budget here, so a
+    // calibrated probe is not guaranteed; `src/jit.rs` unit tests cover the
+    // native iterator step directly.
+    let profile = assert_jit_matches_vm_with_diagnostics(
+        r#"
+        @!include("std") use io;
+        fn work(values: int[], words: str[], text: str, rounds: int) -> int {
+            var sum = 0;
+            for round in 0..rounds {
+                for value in values {
+                    if value % 7 == 3 { continue; }
+                    if value > 900 { break; }
+                    defer { sum += 1; }
+                    sum += value;
+                }
+                for word in words { sum += word.len(); }
+                for letter in text { if letter == 'é' { sum += 100; } else { sum += 1; } }
+                for value in values, letter in text { if letter == '€' { sum += value; } }
+            }
+            sum
+        }
+        fn main() {
+            var values: int[] = [0];
+            for i in 1..1000 { values.append(i); }
+            var words: str[] = ["a"];
+            for i in 1..700 { words.append("bb"); }
+            io::println(work(values, words, "abé€d", 20));
+            io::println(work(values, words, "né€", 120));
+        }
+        "#,
+        "for-each",
+    );
+    assert!(compiled_function_count(&profile) >= 1, "{profile}");
+}
+
+#[test]
+fn jit_for_each_reports_invalidated_iteration_and_error_items_like_the_vm() {
+    // Replacing an element keeps the iterator valid; growing the array through
+    // an alias does not.
+    assert_jit_matches_vm_with_diagnostics(
+        r#"
+        @!include("std") use io;
+        fn work(values: int[], alias: int[], grow: int) -> int {
+            var seen = 0;
+            for value in values {
+                seen += value;
+                alias[0] = 1;
+                if seen == grow { io::println("grow"); alias.append(1); }
+            }
+            seen
+        }
+        fn fresh() -> int[] {
+            var values: int[] = [1];
+            for i in 1..4000 { values.append(1); }
+            values
+        }
+        fn main() -> nil {
+            var first = fresh();
+            io::println(work(first, first, -1));
+            var second = fresh();
+            io::println(work(second, second, 3500).error_kind());
+            var third = fresh();
+            const total = work(third, third, 3600)!!;
+            io::println(total);
+        }
+        "#,
+        "for-each-invalidated",
+    );
+    assert_jit_matches_vm_with_diagnostics(
+        r#"
+        @!include("std") use io;
+        fn work(values: int[]) -> int {
+            var sum = 0;
+            for value in values { sum += value; }
+            sum
+        }
+        fn main() -> nil {
+            var values: int[] = [1];
+            for i in 1..4000 { values.append(1); }
+            io::println(work(values));
+            values[3900] = 1 / 0;
+            io::println(work(values).error_kind());
+            const total = work(values)!!;
+            io::println(total);
+        }
+        "#,
+        "for-each-error-item",
+    );
+}
+
+#[test]
+fn jit_restores_type_tag_constants_before_unlowered_construction() {
+    // The native loop leaves at the aggregate construction with the type tag
+    // and field name constants on the operand stack.
+    assert_jit_matches_vm_with_diagnostics(
+        r#"
+        @!include("std") use io;
+        enum Shape { Square(side: int), Dot }
+        struct Pair { left: int, right: int }
+        fn work(n: int) -> int {
+            var i = 0;
+            var sum = 0;
+            while i < n {
+                if i % 700 == 699 {
+                    const pair = Pair(i, 2);
+                    sum += match Shape::Square(pair.left) {
+                        Shape::Square(side) => side + pair.right,
+                        Shape::Dot => 1,
+                    };
+                }
+                sum += 1;
+                i += 1;
+            }
+            sum
+        }
+        fn main() { io::println(work(9000)); }
+        "#,
+        "type-tags",
+    );
+}

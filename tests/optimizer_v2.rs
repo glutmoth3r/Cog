@@ -465,3 +465,266 @@ fn inlined_constants_resolve_in_the_callee_module() {
         assert_eq!(execute(&program, jit), b"42\n3000\n");
     }
 }
+
+#[test]
+fn guard_clauses_inline_with_the_same_values_errors_and_cleanup() {
+    let (optimized, reference) = inline_differential(
+        r#"
+        var trace = 0;
+        const LIMIT = 10;
+        @inline("never") fn mark(x: int) -> int { trace = trace * 10 + x; x }
+        HELPER fn clamp(x: int) -> int { if x < 0 { return 0; } x * 3 + 100 }
+        HELPER fn bounded(x: int) -> int {
+            if x < 0 { const flipped = 0 - x; return flipped; }
+            const next = x + 1;
+            if next > LIMIT { return LIMIT; };
+            return next * 2;
+        }
+        HELPER fn fragile(x: int) -> int { if x > 1 { return 100 / (x - x); } x }
+        HELPER fn divide(x: int) -> int { if x < 0 { return 0; } 100 / x }
+        HELPER fn first(a: int, b: int) -> int { if true { return a; } b }
+        HELPER fn second(a: int, b: int) -> int { if false { return a; } b }
+        // Two functions keep each caller within the JIT size limit.
+        @inline("never") fn values(i: int) {
+            io::println(clamp(i))!!;
+            io::println(bounded(i * 7))!!;
+            io::println(first(mark(1), mark(2)) + second(mark(3), mark(4)))!!;
+        }
+        @inline("never") fn failures(i: int) {
+            // A failed condition is the value of the whole call.
+            io::println(clamp(1 / 0).error_kind())!!;
+            io::println(try { fragile(i + 1) } catch (error) { -1 })!!;
+            io::println(try { divide(i) + clamp(100 / i) } catch (error) { -2 })!!;
+        }
+        fn work(n: int) {
+            defer { io::println(trace)!!; }
+            for i in -1..n {
+                values(i);
+                failures(i);
+            }
+            io::println(divide(0).error_kind())!!;
+        }
+        fn main() { work(2); }
+        "#,
+        "0\n7\n5\nDivisionByZero\n0\n0\n\
+         100\n2\n5\nDivisionByZero\n1\n-2\n\
+         103\n16\n5\nDivisionByZero\n-1\n500\n\
+         DivisionByZero\n123412341234\n",
+    );
+    for (caller, names) in [
+        ("values", &["clamp", "bounded", "first", "second"][..]),
+        ("failures", &["clamp", "fragile", "divide"]),
+        ("work", &["divide"]),
+    ] {
+        for name in names {
+            let (_, before) = function(&reference, caller);
+            assert!(calls_helper(&reference, before, name), "{caller} {name}");
+            let (_, after) = function(&optimized, caller);
+            assert!(!calls_helper(&optimized, after, name), "{caller} {name}");
+        }
+    }
+}
+
+#[test]
+fn nested_calls_inline_with_the_same_order_values_and_errors() {
+    let (optimized, reference) = inline_differential(
+        r#"
+        var trace = 0;
+        const STEP = 3;
+        @inline("never") fn mark(x: int) -> int { trace = trace * 10 + x; x }
+        HELPER fn leaf(x: int) -> int { 100 / x + STEP }
+        HELPER fn pair(a: int, b: int) -> int { a * 100 + b }
+        HELPER fn middle(x: int) -> int { pair(leaf(x), leaf(x + 1)) }
+        HELPER fn outer(x: int) -> int { middle(x) + leaf(2) }
+        HELPER fn swapped(a: int, b: int) -> int { pair(b, a) }
+        fn work(n: int) {
+            const STEP = 1000;
+            for i in -1..n {
+                io::println(outer(i + STEP - 1000))!!;
+                io::println(swapped(mark(1), mark(2)))!!;
+                io::println(try { outer(100 / i) } catch (error) { -1 })!!;
+            }
+            io::println(middle(0).error_kind())!!;
+            io::println(trace)!!;
+        }
+        fn main() { work(2); }
+        "#,
+        "Error: division by zero\n201\n255\n\
+         Error: division by zero\n201\n-1\n\
+         10406\n201\n456\n\
+         DivisionByZero\n121212\n",
+    );
+    let work = function(&optimized, "work").1;
+    for name in ["leaf", "pair", "middle", "outer", "swapped"] {
+        assert!(!calls_helper(&optimized, work, name), "{name}: {work:?}");
+    }
+    assert!(calls_helper(
+        &reference,
+        function(&reference, "work").1,
+        "outer"
+    ));
+}
+
+#[test]
+fn recursive_unsupported_and_oversized_nested_calls_stay_calls() {
+    let (optimized, _) = inline_differential(
+        r#"
+        HELPER fn factorial(n: int) -> int {
+            if n <= 1 { return 1; }
+            n * factorial(n - 1)
+        }
+        HELPER fn even(n: int) -> bool { if n == 0 { return true; } odd(n - 1) }
+        HELPER fn odd(n: int) -> bool { if n == 0 { return false; } even(n - 1) }
+        HELPER fn wraps_recursion(n: int) -> int { factorial(n) + 1 }
+        @inline("never") fn kept(n: int) -> int { n + 1 }
+        HELPER fn wraps_kept(n: int) -> int { kept(n) + 1 }
+        HELPER fn wide(n: int) -> int { n + n + n + n + n + n + n + n }
+        HELPER fn too_wide(n: int) -> int { wide(n) + wide(n) + wide(n) }
+        HELPER fn effect(n: int) -> int { if n > 0 { io::println(n)!!; return n; } 0 }
+        fn work(n: int) {
+            io::println(factorial(n))!!;
+            io::println(even(n))!!;
+            io::println(wraps_recursion(n))!!;
+            io::println(wraps_kept(n))!!;
+            io::println(too_wide(n))!!;
+            io::println(effect(n))!!;
+        }
+        fn main() { work(4); }
+        "#,
+        "24\ntrue\n25\n6\n96\n4\n4\n",
+    );
+    let work = function(&optimized, "work").1;
+    for name in [
+        "factorial",
+        "even",
+        "wraps_recursion",
+        "wraps_kept",
+        "too_wide",
+        "effect",
+    ] {
+        assert!(calls_helper(&optimized, work, name), "{name}: {work:?}");
+    }
+}
+
+#[test]
+fn guard_and_nested_inlining_never_push_a_caller_past_the_jit_size_limit() {
+    // The documented limit of native code. Enough calls that inlining them all
+    // would exceed it, while the function with calls stays below it.
+    const JIT_LIMIT: usize = 512;
+    let calls = (0..22)
+        .map(|offset| format!("sum += clamp(i + {offset});\n"))
+        .collect::<String>();
+    let (optimized, reference) = inline_differential(
+        &r#"
+        HELPER fn clamp(x: int) -> int { if x < 0 { return 0; } x * 3 + 100 }
+        HELPER fn twice(x: int) -> int { x * 2 }
+        fn big(n: int) -> int {
+            var sum = 0;
+            for i in 0..n {
+                CALLS
+                sum += twice(i);
+            }
+            sum
+        }
+        fn small(n: int) -> int { clamp(n) + clamp(0 - 1) }
+        fn main() { io::println(big(3))!!; io::println(small(3))!!; }
+        "#
+        .replace("CALLS", &calls),
+        "8883\n109\n",
+    );
+    let (_, big) = function(&optimized, "big");
+    let (_, baseline) = function(&reference, "big");
+    assert!(baseline.len() <= JIT_LIMIT, "{}", baseline.len());
+    assert!(big.len() <= JIT_LIMIT, "{}", big.len());
+    assert!(calls_helper(&optimized, big, "clamp"), "{big:?}");
+    // Other inlining in the same function, and wider inlining elsewhere, stay.
+    assert!(!calls_helper(&optimized, big, "twice"), "{big:?}");
+    let (_, small) = function(&optimized, "small");
+    assert!(!calls_helper(&optimized, small, "clamp"), "{small:?}");
+}
+
+#[test]
+fn nested_inline_frames_keep_the_error_origin_and_callers() {
+    let source = r#"
+        HELPER fn leaf(x: int) -> int { if x == 0 { return 100 / x; } x }
+        HELPER fn outer(x: int) -> int { leaf(x) + 1 }
+        fn work(n: int) { io::println(outer(n)!!)!!; }
+        fn main() { work(0); }
+    "#;
+    let mut traces = Vec::new();
+    for marker in ["@inline", "@inline(\"never\")"] {
+        let program = compile(&source.replace("HELPER", marker));
+        let program = bytecode::decode(&bytecode::encode(&program).unwrap()).unwrap();
+        for jit in [false, true] {
+            let mut output = Vec::new();
+            let mut context = cog::runtime::RuntimeContext::new(
+                &mut output,
+                cog::runtime::VmCapabilities::default(),
+            );
+            context.configure_jit(jit, None, false);
+            let error = cog::interpreter::run_with_context(&program, &mut context).unwrap_err();
+            assert_eq!(error.kind(), "DivisionByZero");
+            let trace = context
+                .last_runtime_diagnostic()
+                .unwrap()
+                .provenance
+                .as_ref()
+                .unwrap();
+            traces.push(
+                std::iter::once(&trace.origin)
+                    .chain(&trace.callers)
+                    // Columns differ because the markers differ in length.
+                    .map(|frame| {
+                        let line = frame.location.as_ref().map(|location| location.line);
+                        (frame.function.clone(), line)
+                    })
+                    .collect::<Vec<_>>(),
+            );
+        }
+    }
+    assert!(
+        traces.windows(2).all(|pair| pair[0] == pair[1]),
+        "{traces:?}"
+    );
+    assert!(traces[0].len() >= 3, "{traces:?}");
+}
+
+#[test]
+fn nested_calls_resolve_in_the_callee_module() {
+    let directory =
+        std::env::temp_dir().join(format!("cog-optimizer-nested-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(
+        directory.join("config.cog"),
+        "const OFFSET = 40;\n\
+         @inline fn shift(x: int) -> int { x + OFFSET }\n\
+         @inline public fn answer(x: int) -> int { shift(x) + 2 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("main.cog"),
+        "@!include(\"std\")\n\
+         use io;\n\
+         use config;\n\
+         @inline fn shift(x: int) -> int { x * 1000 }\n\
+         fn work(n: int) { const shift = 7; io::println(config::answer(n))!!; \
+         io::println(shift + n)!!; }\n\
+         fn main() { work(1); }\n",
+    )
+    .unwrap();
+    let loaded = project::load(&directory, None, false)
+        .unwrap_or_else(|errors| panic!("{}", cog::frontend::render(&errors)));
+    let program = project::compile(loaded.program, loaded.diagnostics, &loaded.names).unwrap();
+    std::fs::remove_dir_all(&directory).unwrap();
+    let (_, work) = function(&program, "work");
+    assert!(
+        !work.iter().any(|op| matches!(op, Instruction::Call(..))
+            && !matches!(op, Instruction::Call(target, _)
+                if program.functions[target].contains("println"))),
+        "{}",
+        program.disassemble()
+    );
+    for jit in [false, true] {
+        assert_eq!(execute(&program, jit), b"43\n8\n");
+    }
+}

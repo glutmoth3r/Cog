@@ -13,7 +13,7 @@ use crate::backend::{CompiledProgram, Emitter, Label};
 use crate::builtins::Builtin;
 use crate::instruction::{Instruction, ValueType};
 use crate::value::{RuntimeType, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 const MAX_INLINE_BODY_NODES: usize = 32;
@@ -241,15 +241,42 @@ fn mutable_capture_names(block: &Block) -> HashSet<String> {
 #[derive(Clone)]
 struct InlineFunction<'a> {
     parameters: Vec<Param>,
-    bindings: Vec<&'a Stmt>,
+    body: InlineBody<'a>,
+    /// Global constants this body reads, excluding the bodies it calls.
     globals: HashSet<String>,
-    body: &'a Expr,
+    /// Global constants read by this body and every body inlined into it.
+    required_globals: HashSet<String>,
+    /// Nodes of this body and of every callee body, counted per call site.
     nodes: usize,
+    /// The body has guard clauses or calls. Such a candidate grows a caller
+    /// considerably, so it has its own budget and is withdrawn from a caller
+    /// that would no longer fit the JIT function limits.
+    wider: bool,
     mode: InlineMode,
 }
 
+/// A function body, or the block of a guard, that can be lowered in place.
+#[derive(Clone)]
+struct InlineBody<'a> {
+    steps: Vec<InlineStep<'a>>,
+    result: &'a Expr,
+}
+
+#[derive(Clone)]
+enum InlineStep<'a> {
+    /// A local constant binding.
+    Bind(&'a Stmt),
+    /// `if cond { ...; return value; }` without an `else` branch. The rest of
+    /// the enclosing body runs when the condition is false.
+    Guard {
+        statement: &'a Stmt,
+        cond: &'a Expr,
+        then: InlineBody<'a>,
+    },
+}
+
 fn collect_inline_functions(program: &Program) -> HashMap<String, InlineFunction<'_>> {
-    let mut functions = HashMap::new();
+    let mut candidates = HashMap::new();
     let globals = program
         .items
         .iter()
@@ -258,8 +285,19 @@ fn collect_inline_functions(program: &Program) -> HashMap<String, InlineFunction
             _ => None,
         })
         .collect::<HashSet<_>>();
+    // A nested call is inlined without resolving its name again, so it must
+    // not also be the unqualified form of some module's function.
+    let qualified_suffixes = program
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Function(function) => function.name.rsplit_once("::"),
+            _ => None,
+        })
+        .map(|(_, name)| name)
+        .collect::<HashSet<_>>();
     for item in &program.items {
-        let candidates: Vec<&FunctionDecl> = match item {
+        let functions: Vec<&FunctionDecl> = match item {
             Item::Function(function) => vec![function],
             Item::Extend(extension) => extension
                 .methods
@@ -268,7 +306,7 @@ fn collect_inline_functions(program: &Program) -> HashMap<String, InlineFunction
                 .collect(),
             _ => Vec::new(),
         };
-        for function in candidates {
+        for function in functions {
             if function.inline == InlineMode::Never
                 || function.comptime
                 || function.asynchronous
@@ -287,83 +325,89 @@ fn collect_inline_functions(program: &Program) -> HashMap<String, InlineFunction
                 continue;
             }
 
-            let (statements, body) = if let Some(expression) = function.body.tail.as_deref() {
-                (&function.body.stmts[..], expression)
-            } else {
-                let Some((statement, preceding)) = function.body.stmts.split_last() else {
-                    continue;
-                };
-                let Stmt::Return(Some(expression)) = statement.node() else {
-                    continue;
-                };
-                (preceding, expression)
+            let mut scan = InlineScan {
+                globals: &globals,
+                referenced_globals: HashSet::new(),
+                calls: Vec::new(),
+                nodes: 0,
             };
-            let mut nodes = 0;
-            let mut available_names = function
+            let mut names = function
                 .params
                 .iter()
                 .map(|parameter| parameter.name.clone())
                 .collect::<Vec<_>>();
-            let mut referenced_globals = HashSet::new();
-            let mut bindings = Vec::with_capacity(statements.len());
-            let mut supported = true;
-            for statement in statements {
-                let Stmt::Const {
-                    pattern: BindingPattern::Name(name),
-                    ty,
-                    value,
-                } = statement.node()
-                else {
-                    supported = false;
-                    break;
-                };
-                if available_names.iter().any(|available| available == name)
-                    || ty
-                        .as_ref()
-                        .is_some_and(|ty| !is_inline_scalar_type(ty) && !is_nil_type(ty))
-                {
-                    supported = false;
-                    break;
-                }
-                nodes += 1;
-                if !is_inlineable_body(
-                    value,
-                    &available_names,
-                    &globals,
-                    &mut referenced_globals,
-                    &mut nodes,
-                ) {
-                    supported = false;
-                    break;
-                }
-                available_names.push(name.clone());
-                bindings.push(statement);
-            }
-            if !supported
-                || !is_inlineable_body(
-                    body,
-                    &available_names,
-                    &globals,
-                    &mut referenced_globals,
-                    &mut nodes,
-                )
+            let Some(body) = scan.body(&function.body, &mut names, true) else {
+                continue;
+            };
+            if scan.nodes > MAX_INLINE_BODY_NODES
+                || scan.calls.iter().any(|(name, _)| {
+                    !name.contains("::") && qualified_suffixes.contains(name.as_str())
+                })
             {
                 continue;
             }
-            functions.insert(
+            let wider = !scan.calls.is_empty()
+                || body
+                    .steps
+                    .iter()
+                    .any(|step| matches!(step, InlineStep::Guard { .. }));
+            candidates.insert(
                 function.name.clone(),
-                InlineFunction {
-                    parameters: function.params.clone(),
-                    bindings,
-                    globals: referenced_globals,
-                    body,
-                    nodes,
-                    mode: function.inline,
-                },
+                (
+                    InlineFunction {
+                        parameters: function.params.clone(),
+                        body,
+                        required_globals: scan.referenced_globals.clone(),
+                        globals: scan.referenced_globals,
+                        nodes: scan.nodes,
+                        wider,
+                        mode: function.inline,
+                    },
+                    scan.calls,
+                ),
             );
         }
     }
-    functions
+    resolve_nested_inlines(candidates)
+}
+
+/// Keeps the candidates whose calls all reach other candidates, adding each
+/// callee's cost to its caller. Recursive functions never become resolved. The
+/// node limit bounds both the code a call site expands to and the nesting depth.
+#[allow(clippy::type_complexity)]
+fn resolve_nested_inlines<'a>(
+    candidates: HashMap<String, (InlineFunction<'a>, Vec<(String, usize)>)>,
+) -> HashMap<String, InlineFunction<'a>> {
+    let mut resolved = HashMap::new();
+    let mut pending = candidates.into_iter().collect::<Vec<_>>();
+    loop {
+        let (ready, waiting): (Vec<_>, Vec<_>) = pending
+            .into_iter()
+            .partition(|(_, entry)| entry.1.iter().all(|(name, _)| resolved.contains_key(name)));
+        if ready.is_empty() {
+            return resolved;
+        }
+        pending = waiting;
+        // Every callee was resolved in an earlier round, so the order within a
+        // round does not matter.
+        for (name, (mut function, calls)) in ready {
+            let mut supported = true;
+            for (callee, arity) in calls {
+                let callee: &InlineFunction<'_> = &resolved[&callee];
+                function.nodes = function.nodes.saturating_add(callee.nodes);
+                if callee.parameters.len() != arity || function.nodes > MAX_INLINE_BODY_NODES {
+                    supported = false;
+                    break;
+                }
+                function
+                    .required_globals
+                    .extend(callee.required_globals.iter().cloned());
+            }
+            if supported {
+                resolved.insert(name, function);
+            }
+        }
+    }
 }
 
 fn is_inline_scalar_type(ty: &TypeAnnotation) -> bool {
@@ -385,98 +429,183 @@ fn is_nil_type(ty: &TypeAnnotation) -> bool {
     !ty.nilable && matches!(runtime_type(ty), Some(RuntimeType::Nil))
 }
 
-fn is_inlineable_body(
-    expr: &Expr,
-    parameters: &[String],
-    globals: &HashSet<String>,
-    referenced_globals: &mut HashSet<String>,
-    nodes: &mut usize,
-) -> bool {
-    *nodes += 1;
-    if *nodes > MAX_INLINE_BODY_NODES {
-        return false;
-    }
-    match expr.node() {
-        Expr::Int(_)
-        | Expr::UInt(_)
-        | Expr::BigInt(_)
-        | Expr::Float(_)
-        | Expr::Char(_)
-        | Expr::Bool(_)
-        | Expr::Nil => true,
-        Expr::Ident(name) => {
-            parameters.contains(name)
-                || (globals.contains(name) && {
-                    referenced_globals.insert(name.clone());
-                    true
-                })
-        }
-        Expr::Unary(UnOp::Neg | UnOp::Not, value) => {
-            is_inlineable_body(value, parameters, globals, referenced_globals, nodes)
-        }
-        Expr::Binary(
-            BinOp::Add
-            | BinOp::Sub
-            | BinOp::Mul
-            | BinOp::Div
-            | BinOp::Mod
-            | BinOp::Eq
-            | BinOp::NotEq
-            | BinOp::Lt
-            | BinOp::LtEq
-            | BinOp::Gt
-            | BinOp::GtEq
-            | BinOp::And
-            | BinOp::Or
-            | BinOp::Xor
-            | BinOp::Shl
-            | BinOp::Shr,
-            left,
-            right,
-        ) => {
-            is_inlineable_body(left, parameters, globals, referenced_globals, nodes)
-                && is_inlineable_body(right, parameters, globals, referenced_globals, nodes)
-        }
-        Expr::Block(block) => {
-            let mut names = parameters.to_vec();
-            for statement in &block.stmts {
-                let Stmt::Const {
-                    pattern: BindingPattern::Name(name),
-                    ty,
-                    value,
-                } = statement.node()
-                else {
-                    return false;
-                };
-                if names.contains(name)
-                    || ty
-                        .as_ref()
-                        .is_some_and(|ty| !is_inline_scalar_type(ty) && !is_nil_type(ty))
-                {
-                    return false;
-                }
-                *nodes += 1;
-                if !is_inlineable_body(value, &names, globals, referenced_globals, nodes) {
-                    return false;
-                }
-                names.push(name.clone());
-            }
-            block.tail.as_ref().is_some_and(|tail| {
-                is_inlineable_body(tail, &names, globals, referenced_globals, nodes)
-            })
-        }
-        Expr::If {
+/// The condition and block of a statement `if` without `else` whose block has
+/// no tail expression.
+fn guard_parts(statement: &Stmt) -> Option<(&Expr, &Block)> {
+    let (cond, block) = match statement.node() {
+        Stmt::If {
             cond,
-            then_branch,
-            else_branch,
-        } => {
-            is_inlineable_body(cond, parameters, globals, referenced_globals, nodes)
-                && is_inlineable_body(then_branch, parameters, globals, referenced_globals, nodes)
-                && else_branch.as_ref().is_none_or(|branch| {
-                    is_inlineable_body(branch, parameters, globals, referenced_globals, nodes)
-                })
+            then_block,
+            else_block: None,
+        } => (cond, then_block),
+        Stmt::Expr(expression) => {
+            let Expr::If {
+                cond,
+                then_branch,
+                else_branch: None,
+            } = expression.node()
+            else {
+                return None;
+            };
+            let Expr::Block(block) = then_branch.node() else {
+                return None;
+            };
+            (cond.as_ref(), block)
         }
-        _ => false,
+        _ => return None,
+    };
+    block.tail.is_none().then_some((cond, block))
+}
+
+/// Checks that a body stays within the inlinable subset and records its cost,
+/// the global constants it reads, and the functions it calls.
+struct InlineScan<'g> {
+    globals: &'g HashSet<String>,
+    referenced_globals: HashSet<String>,
+    calls: Vec<(String, usize)>,
+    nodes: usize,
+}
+
+impl InlineScan<'_> {
+    /// Statements followed by a tail expression or a final `return value`.
+    /// Guards are accepted in a function body, not inside another guard.
+    fn body<'a>(
+        &mut self,
+        block: &'a Block,
+        names: &mut Vec<String>,
+        allow_guards: bool,
+    ) -> Option<InlineBody<'a>> {
+        let (statements, result) = if let Some(expression) = block.tail.as_deref() {
+            (&block.stmts[..], expression)
+        } else {
+            let (statement, preceding) = block.stmts.split_last()?;
+            let Stmt::Return(Some(expression)) = statement.node() else {
+                return None;
+            };
+            (preceding, expression)
+        };
+        let mut steps = Vec::with_capacity(statements.len());
+        for statement in statements {
+            if let Stmt::Const { .. } = statement.node() {
+                if !self.binding(statement, names) {
+                    return None;
+                }
+                steps.push(InlineStep::Bind(statement));
+                continue;
+            }
+            let (cond, then_block) = guard_parts(statement).filter(|_| allow_guards)?;
+            self.nodes += 1;
+            if !self.expression(cond, names) {
+                return None;
+            }
+            let then = self.body(then_block, &mut names.clone(), false)?;
+            steps.push(InlineStep::Guard {
+                statement,
+                cond,
+                then,
+            });
+        }
+        self.expression(result, names)
+            .then_some(InlineBody { steps, result })
+    }
+
+    fn binding(&mut self, statement: &Stmt, names: &mut Vec<String>) -> bool {
+        let Stmt::Const {
+            pattern: BindingPattern::Name(name),
+            ty,
+            value,
+        } = statement.node()
+        else {
+            return false;
+        };
+        if names.contains(name)
+            || ty
+                .as_ref()
+                .is_some_and(|ty| !is_inline_scalar_type(ty) && !is_nil_type(ty))
+        {
+            return false;
+        }
+        self.nodes += 1;
+        if !self.expression(value, names) {
+            return false;
+        }
+        names.push(name.clone());
+        true
+    }
+
+    fn expression(&mut self, expr: &Expr, names: &[String]) -> bool {
+        self.nodes += 1;
+        if self.nodes > MAX_INLINE_BODY_NODES {
+            return false;
+        }
+        match expr.node() {
+            Expr::Int(_)
+            | Expr::UInt(_)
+            | Expr::BigInt(_)
+            | Expr::Float(_)
+            | Expr::Char(_)
+            | Expr::Bool(_)
+            | Expr::Nil => true,
+            Expr::Ident(name) => {
+                names.contains(name)
+                    || (self.globals.contains(name) && {
+                        self.referenced_globals.insert(name.clone());
+                        true
+                    })
+            }
+            Expr::Unary(UnOp::Neg | UnOp::Not, value) => self.expression(value, names),
+            Expr::Binary(
+                BinOp::Add
+                | BinOp::Sub
+                | BinOp::Mul
+                | BinOp::Div
+                | BinOp::Mod
+                | BinOp::Eq
+                | BinOp::NotEq
+                | BinOp::Lt
+                | BinOp::LtEq
+                | BinOp::Gt
+                | BinOp::GtEq
+                | BinOp::And
+                | BinOp::Or
+                | BinOp::Xor
+                | BinOp::Shl
+                | BinOp::Shr,
+                left,
+                right,
+            ) => self.expression(left, names) && self.expression(right, names),
+            Expr::Block(block) => {
+                let mut names = names.to_vec();
+                block
+                    .stmts
+                    .iter()
+                    .all(|statement| self.binding(statement, &mut names))
+                    && block
+                        .tail
+                        .as_ref()
+                        .is_some_and(|tail| self.expression(tail, &names))
+            }
+            Expr::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                self.expression(cond, names)
+                    && self.expression(then_branch, names)
+                    && else_branch
+                        .as_ref()
+                        .is_none_or(|branch| self.expression(branch, names))
+            }
+            // Only calls by function name; whether the callee can be inlined
+            // is decided once every candidate is known.
+            Expr::Call(name, arguments) if !names.contains(name) => {
+                self.calls.push((name.clone(), arguments.len()));
+                arguments.iter().all(|argument| {
+                    argument.name.is_none() && self.expression(&argument.value, names)
+                })
+            }
+            _ => false,
+        }
     }
 }
 
@@ -872,6 +1001,17 @@ struct Codegen<'a> {
     literal_types: &'a HashMap<usize, crate::ast::TypeAnnotation>,
     inline_functions: HashMap<String, InlineFunction<'a>>,
     inline_nodes_remaining: usize,
+    /// The budget of wider candidates. It is separate so that they never take
+    /// the place of other inlining.
+    wider_nodes_remaining: usize,
+    /// Number of inlined bodies enclosing the code being generated.
+    inline_depth: usize,
+    /// The function or closure whose code is being generated.
+    region: String,
+    /// Functions that keep calls to wider candidates.
+    direct_regions: &'a BTreeSet<String>,
+    /// Functions that inlined a wider candidate.
+    widened_regions: BTreeSet<String>,
     trace_optimizer: bool,
     closures: Vec<ClosureDef>,
     next_closure: usize,
@@ -906,12 +1046,30 @@ pub fn compile(program: &Program) -> Result<CompiledProgram, CodegenError> {
     compile_with_modules(program, &HashMap::new())
 }
 
+/// Lowers a program without finishing it, for checks that emit no artifact.
 pub(crate) fn lower_with_names(
     program: &Program,
     names: &std::collections::BTreeMap<String, String>,
     require_main: bool,
 ) -> Result<Emitter, CodegenError> {
-    lower_with_modules_and_names(program, &HashMap::new(), names, require_main)
+    let function_modules = HashMap::new();
+    let (program, checked) = expand_checked(program, &function_modules, names)?;
+    emit_program(
+        &program,
+        &checked,
+        &function_modules,
+        require_main,
+        &BTreeSet::new(),
+    )
+    .map(|(emitter, _)| emitter)
+}
+
+pub(crate) fn compile_with_names(
+    program: &Program,
+    names: &std::collections::BTreeMap<String, String>,
+    require_main: bool,
+) -> Result<CompiledProgram, CodegenError> {
+    compile_within_limits(program, &HashMap::new(), names, require_main)
 }
 
 fn is_main_arguments_parameter(parameters: &[Param]) -> bool {
@@ -939,29 +1097,61 @@ pub fn compile_with_modules(
     program: &Program,
     function_modules: &HashMap<String, String>,
 ) -> Result<CompiledProgram, CodegenError> {
-    lower_with_modules_and_names(
+    compile_within_limits(
         program,
         function_modules,
         &std::collections::BTreeMap::new(),
         true,
-    )?
-    .finish()
-    .map_err(CodegenError::new)
+    )
 }
 
-fn lower_with_modules_and_names(
+/// Lowers and finishes a program. Wider inlining must not make a function
+/// ineligible for native code: a function that inlined a wider candidate and
+/// exceeds a JIT limit is generated again with those calls kept. Only the
+/// finished bytecode has the final size, so the program is lowered once more.
+fn compile_within_limits(
     program: &Program,
     function_modules: &HashMap<String, String>,
     names: &std::collections::BTreeMap<String, String>,
     require_main: bool,
-) -> Result<Emitter, CodegenError> {
+) -> Result<CompiledProgram, CodegenError> {
+    let (program, checked) = expand_checked(program, function_modules, names)?;
+    let mut direct_regions = BTreeSet::new();
+    loop {
+        let (emitter, widened) = emit_program(
+            &program,
+            &checked,
+            function_modules,
+            require_main,
+            &direct_regions,
+        )?;
+        let compiled = emitter.finish().map_err(CodegenError::new)?;
+        // A function that keeps its calls is never widened again, so each
+        // repetition adds a function and the loop ends.
+        let oversized = crate::jit::functions_over_limits(&compiled, &widened);
+        if oversized.is_empty() {
+            return Ok(compiled);
+        }
+        if std::env::var_os("COG_OPT_TRACE").is_some() {
+            for name in &oversized {
+                eprintln!("[optimizer] {name} keeps wider calls: JIT function limit");
+            }
+        }
+        direct_regions.extend(oversized);
+    }
+}
+
+fn expand_checked(
+    program: &Program,
+    function_modules: &HashMap<String, String>,
+    names: &std::collections::BTreeMap<String, String>,
+) -> Result<(Program, crate::analysis::CheckResult), CodegenError> {
     let expanded = if names.is_empty() {
         crate::generics::expand(program, function_modules)
     } else {
         crate::generics::expand_with_names(program, function_modules, names)
     };
     let (program, checked) = expanded.map_err(CodegenError::from_diagnostics)?;
-    let program = &program;
     if program
         .items
         .iter()
@@ -974,6 +1164,18 @@ fn lower_with_modules_and_names(
     if !checked.diagnostics.is_empty() {
         return Err(CodegenError::from_diagnostics(checked.diagnostics));
     }
+    Ok((program, checked))
+}
+
+/// Emits an expanded program. Also returns the functions that inlined a wider
+/// candidate.
+fn emit_program(
+    program: &Program,
+    checked: &crate::analysis::CheckResult,
+    function_modules: &HashMap<String, String>,
+    require_main: bool,
+    direct_regions: &BTreeSet<String>,
+) -> Result<(Emitter, BTreeSet<String>), CodegenError> {
     let mut functions: HashMap<String, FunctionSig> = HashMap::new();
     let mut struct_defs: HashMap<String, &[crate::ast::StructField]> = HashMap::new();
     let mut struct_visibility: HashMap<String, Visibility> = HashMap::new();
@@ -1163,6 +1365,11 @@ fn lower_with_modules_and_names(
         literal_types: &checked.literal_types,
         inline_functions,
         inline_nodes_remaining: MAX_INLINE_NODES_PER_FUNCTION,
+        wider_nodes_remaining: MAX_INLINE_NODES_PER_FUNCTION,
+        inline_depth: 0,
+        region: String::new(),
+        direct_regions,
+        widened_regions: BTreeSet::new(),
         trace_optimizer: std::env::var_os("COG_OPT_TRACE").is_some(),
         closures: Vec::new(),
         next_closure: 0,
@@ -1292,7 +1499,7 @@ fn lower_with_modules_and_names(
         closure_index += 1;
     }
 
-    Ok(cg.out)
+    Ok((cg.out, cg.widened_regions))
 }
 
 impl<'a> Codegen<'a> {
@@ -1308,6 +1515,8 @@ impl<'a> Codegen<'a> {
         let saved_async = self.in_async;
         let saved_defers = self.active_defers.clone();
         self.current_function = closure.callsite_function.clone();
+        self.region.clone_from(&closure.name);
+        self.wider_nodes_remaining = MAX_INLINE_NODES_PER_FUNCTION;
         self.current_module = closure.module.clone();
         self.function_result_type = closure.result_type.clone();
         self.in_function = true;
@@ -1422,6 +1631,8 @@ impl<'a> Codegen<'a> {
         top_level_uses: &[crate::ast::UseDecl],
     ) -> Result<(), CodegenError> {
         self.inline_nodes_remaining = MAX_INLINE_NODES_PER_FUNCTION;
+        self.wider_nodes_remaining = MAX_INLINE_NODES_PER_FUNCTION;
+        self.region.clone_from(&f.name);
         self.current_function = Some(f.name.clone());
         let saved_async = self.in_async;
         let saved_propagation = self.implicit_propagation;
@@ -3584,22 +3795,40 @@ impl<'a> Codegen<'a> {
         } else {
             LOOP_INLINE_BODY_NODES
         };
+        // A call inside an inlined body is part of the outer decision: its
+        // nodes are already counted and reserved, and it cannot stay a call.
+        let nested = self.inline_depth > 0;
+        let remaining = if function.wider {
+            self.wider_nodes_remaining
+        } else {
+            self.inline_nodes_remaining
+        };
         if function.mode == InlineMode::Never
-            || (function.mode == InlineMode::Auto && function.nodes > auto_limit)
-            || function.nodes > self.inline_nodes_remaining
+            || (!nested
+                && ((function.mode == InlineMode::Auto && function.nodes > auto_limit)
+                    || function.nodes > remaining
+                    || (function.wider && self.direct_regions.contains(&self.region))))
             || arguments.len() != function.parameters.len()
         {
             return Ok(false);
         }
 
+        let constant = |name: &String| {
+            let value = self.global_constant_values.get(name)?;
+            Self::constant_value_expression(value)?;
+            Some((name.clone(), value.clone()))
+        };
+        if function
+            .required_globals
+            .iter()
+            .any(|name| constant(name).is_none())
+        {
+            return Ok(false);
+        }
         let Some(globals) = function
             .globals
             .iter()
-            .map(|name| {
-                let value = self.global_constant_values.get(name)?;
-                Self::constant_value_expression(value)?;
-                Some((name.clone(), value.clone()))
-            })
+            .map(constant)
             .collect::<Option<Vec<_>>>()
         else {
             return Ok(false);
@@ -3613,7 +3842,12 @@ impl<'a> Codegen<'a> {
             );
         }
         // Reserve the budget before lowering arguments that can inline calls of their own.
-        self.inline_nodes_remaining -= function.nodes;
+        if !nested && function.wider {
+            self.wider_nodes_remaining -= function.nodes;
+            self.widened_regions.insert(self.region.clone());
+        } else if !nested {
+            self.inline_nodes_remaining -= function.nodes;
+        }
         let mut slots = Vec::with_capacity(arguments.len());
         for (argument, parameter) in arguments.iter().zip(&function.parameters) {
             self.compile_call_argument(argument, parameter.ty.as_ref(), scopes)?;
@@ -3639,13 +3873,15 @@ impl<'a> Codegen<'a> {
         // Arguments belong to the caller; the body keeps the callee as a
         // logical frame for runtime Error provenance.
         let outer_inline_frame = self.out.enter_inline(name);
-        let result = (|| {
-            let mut deferred = self.active_defers.clone();
-            for binding in &function.bindings {
-                self.compile_stmt(binding, scopes, &mut deferred)?;
-            }
-            self.compile_expr(function.body, scopes)
-        })();
+        self.inline_depth += 1;
+        let mut deferred = self.active_defers.clone();
+        let result = self.compile_inline_steps(
+            &function.body.steps,
+            function.body.result,
+            scopes,
+            &mut deferred,
+        );
+        self.inline_depth -= 1;
         self.out.leave_inline(outer_inline_frame);
         self.cleanup_boundary = saved_cleanup_boundary;
         self.error_handler = saved_error_handler;
@@ -3653,6 +3889,68 @@ impl<'a> Codegen<'a> {
         scopes.pop();
         result?;
         Ok(true)
+    }
+
+    /// Lowers an inlined body, leaving its value on the operand stack. A guard
+    /// takes the shape of an `if` expression: an Error condition is the value
+    /// of the whole body, as the function would return it.
+    fn compile_inline_steps(
+        &mut self,
+        steps: &[InlineStep<'a>],
+        result: &'a Expr,
+        scopes: &mut Scopes,
+        deferred: &mut Vec<Deferred>,
+    ) -> Result<(), CodegenError> {
+        for (index, step) in steps.iter().enumerate() {
+            match step {
+                InlineStep::Bind(binding) => self.compile_stmt(binding, scopes, deferred)?,
+                InlineStep::Guard {
+                    statement,
+                    cond,
+                    then,
+                } => {
+                    let rest = &steps[index + 1..];
+                    if let Some(Value::Bool(value)) = self.fold_constant_expression(cond, scopes) {
+                        return if value {
+                            self.compile_inline_scope(then, scopes, deferred)
+                        } else {
+                            self.compile_inline_steps(rest, result, scopes, deferred)
+                        };
+                    }
+                    let else_label = self.fresh_label("inline_guard_else");
+                    let end_label = self.fresh_label("inline_guard_end");
+                    let saved_source = self.out.enter_source(statement.span());
+                    let guarded = (|| {
+                        self.compile_expr(cond, scopes)?;
+                        self.validate_condition(scopes, Some(end_label))?;
+                        self.out.jump(Instruction::JumpIfFalse(0), else_label);
+                        self.compile_inline_scope(then, scopes, deferred)?;
+                        self.out.jump(Instruction::Jump(0), end_label);
+                        Ok::<(), CodegenError>(())
+                    })();
+                    self.out.leave_source(saved_source);
+                    guarded?;
+                    self.out.bind(else_label);
+                    self.compile_inline_steps(rest, result, scopes, deferred)?;
+                    self.out.bind(end_label);
+                    return Ok(());
+                }
+            }
+        }
+        self.compile_expr(result, scopes)
+    }
+
+    /// Lowers a guard block in its own lexical scope.
+    fn compile_inline_scope(
+        &mut self,
+        body: &InlineBody<'a>,
+        scopes: &mut Scopes,
+        deferred: &mut Vec<Deferred>,
+    ) -> Result<(), CodegenError> {
+        scopes.push();
+        let result = self.compile_inline_steps(&body.steps, body.result, scopes, deferred);
+        scopes.pop();
+        result
     }
 
     fn fold_constant_expression(&self, expr: &Expr, scopes: &Scopes) -> Option<Value> {
@@ -3781,7 +4079,10 @@ impl<'a> Codegen<'a> {
     ) -> Option<Value> {
         let resolved = self.resolve_function_name(name, scopes).ok()?;
         let function = self.inline_functions.get(&resolved)?;
-        if args.len() != function.parameters.len() || nodes.saturating_add(function.nodes) > 64 {
+        if function.wider
+            || args.len() != function.parameters.len()
+            || nodes.saturating_add(function.nodes) > 64
+        {
             return None;
         }
 
@@ -3833,7 +4134,10 @@ impl<'a> Codegen<'a> {
         );
         global_values.append(&mut values);
         let mut values = global_values;
-        for binding in &function.bindings {
+        for step in &function.body.steps {
+            let InlineStep::Bind(binding) = step else {
+                return None;
+            };
             let Stmt::Const {
                 pattern: BindingPattern::Name(name),
                 ty: None,
@@ -3847,7 +4151,8 @@ impl<'a> Codegen<'a> {
             parameter_names.push(name.clone());
             values.push(Self::constant_value_expression(&value)?);
         }
-        let expression = substitute_constant_parameters(function.body, &parameter_names, &values)?;
+        let expression =
+            substitute_constant_parameters(function.body.result, &parameter_names, &values)?;
         crate::comptime::fold_constant_expression(&expression)
     }
 
@@ -4379,6 +4684,11 @@ impl<'a> Codegen<'a> {
                     specialization.clone()
                 } else if let Some(specialization) = function_specialization {
                     specialization.clone()
+                } else if self.inline_depth > 0 {
+                    // A call in an inlined body names an inline candidate.
+                    // The name belongs to the callee's module, so it is not
+                    // resolved again from the function being compiled.
+                    name.clone()
                 } else {
                     self.resolve_function_name(name, scopes)?
                 };

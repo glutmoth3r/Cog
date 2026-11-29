@@ -40,7 +40,7 @@ impl Loaded {
             &self.names,
             &self.build_inputs,
             kind == config::PackageKind::Application,
-            crate::backend::Emitter::check,
+            check_lowering,
         )
         .map(|(_, warnings)| warnings)
     }
@@ -971,15 +971,8 @@ pub fn check_with_inputs_and_warnings(
     names: &BTreeMap<String, String>,
     inputs: &crate::build_inputs::BuildInputs,
 ) -> Result<Vec<Diagnostic>, String> {
-    finish_source(
-        program,
-        diagnostics,
-        names,
-        inputs,
-        false,
-        crate::backend::Emitter::check,
-    )
-    .map(|(_, warnings)| warnings)
+    finish_source(program, diagnostics, names, inputs, false, check_lowering)
+        .map(|(_, warnings)| warnings)
 }
 
 /// Compile a library and retain callable metadata for native artifact emission.
@@ -1014,7 +1007,7 @@ fn compile_source_program(
         names,
         inputs,
         require_main,
-        crate::backend::Emitter::finish,
+        crate::codegen::compile_with_names,
     )?;
     for name in compiled.functions.values_mut().chain(
         compiled
@@ -1029,13 +1022,27 @@ fn compile_source_program(
     Ok((compiled, warnings))
 }
 
+fn check_lowering(
+    program: &Program,
+    names: &BTreeMap<String, String>,
+    require_main: bool,
+) -> Result<(), crate::codegen::CodegenError> {
+    crate::codegen::lower_with_names(program, names, require_main)?
+        .check()
+        .map_err(crate::codegen::CodegenError::new)
+}
+
 fn finish_source<T>(
     mut program: Program,
     mut diagnostics: Vec<Diagnostic>,
     names: &BTreeMap<String, String>,
     inputs: &crate::build_inputs::BuildInputs,
     require_main: bool,
-    finish: impl FnOnce(crate::backend::Emitter) -> Result<T, String>,
+    lower: impl FnOnce(
+        &Program,
+        &BTreeMap<String, String>,
+        bool,
+    ) -> Result<T, crate::codegen::CodegenError>,
 ) -> Result<(T, Vec<Diagnostic>), String> {
     inputs.begin();
     if let Err(message) = crate::ast_budget::program(&program) {
@@ -1070,9 +1077,7 @@ fn finish_source<T>(
         }
         return Err(render(diagnostics));
     }
-    let output = crate::codegen::lower_with_names(&program, names, require_main)
-        .and_then(|emitter| finish(emitter).map_err(crate::codegen::CodegenError::new))
-        .map_err(|error| render(error.diagnostics))?;
+    let output = lower(&program, names, require_main).map_err(|error| render(error.diagnostics))?;
     Ok((output, crate::lint::check_with_names(&program, names)))
 }
 

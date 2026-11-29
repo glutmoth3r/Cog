@@ -61,7 +61,7 @@ const TOKEN_CAPACITY_NS: u64 = 20_000_000;
 const TOKEN_REFILL_PER_NS: f64 = 0.02;
 const MAX_PROFILE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PROFILE_METRIC_NS: u64 = 60_000_000_000;
-const APE_VERSION: u32 = 18;
+const APE_VERSION: u32 = 20;
 static PROFILE_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 const EXIT_COMPLETED: i32 = 0;
@@ -93,6 +93,14 @@ const TAG_BIGINT_SMALL_UNSIGNED_BASE: u64 = 3 << 32;
 // Native arithmetic results have no input root, so restore them from payload.
 const TAG_BIGINT_JIT_SIGNED: u64 = 12;
 const TAG_BIGINT_JIT_UNSIGNED: u64 = 13;
+// A `TAG_STR` or `TAG_OPAQUE` payload with this bit names a bytecode constant
+// instead of a root, so a constant pushed in a loop never grows the roots. Root
+// indices stay below `MAX_JIT_ROOTS`.
+const CONSTANT_PAYLOAD: u64 = 1 << 63;
+/// Compiler-generated `for` iteration imports with a native fast path. Names
+/// starting with `$` cannot be spelled in source.
+const ITERATOR_NEXT: &str = "$vm::iterator_next";
+const ITERATOR_CURRENT: &str = "$vm::iterator_current";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum JitExit {
@@ -274,7 +282,7 @@ struct BridgeStats {
 
 struct JitExecutionContext<'a, 'bridge> {
     artifact: &'a CompiledProgram,
-    variant_tags: &'a VariantTags,
+    tables: &'a ProgramTables,
     callable_source: JitCallableSource<'a>,
     /// Memoized callee resolutions for this invocation. Call sites are few,
     /// so a linear scan is cheaper than hashing.
@@ -304,12 +312,12 @@ struct JitExecutionContext<'a, 'bridge> {
 impl<'a> JitExecutionContext<'a, '_> {
     fn new(
         artifact: &'a CompiledProgram,
-        variant_tags: &'a VariantTags,
+        tables: &'a ProgramTables,
         callable_source: JitCallableSource<'a>,
     ) -> Self {
         Self {
             artifact,
-            variant_tags,
+            tables,
             callable_source,
             callables: Vec::new(),
             owner: None,
@@ -370,14 +378,21 @@ struct FunctionPlan {
     callable_from_jit: bool,
 }
 
+/// Per-program data shared by generated code and its helpers. It is derived
+/// only from the bytecode, so AOT compilation and loading build the same ids.
 #[derive(Debug, Clone, Default)]
-struct VariantTags {
+struct ProgramTables {
     names: Vec<String>,
     by_name: HashMap<String, u32>,
     enum_variants: HashMap<String, Vec<u32>>,
+    /// String and type-tag constants in bytecode order. Each value is a clone
+    /// of the instruction operand, so it shares the VM's allocation.
+    constants: Vec<Value>,
+    /// The constant pushed by an instruction, keyed by its PC.
+    constant_ids: HashMap<usize, u64>,
 }
 
-impl VariantTags {
+impl ProgramTables {
     fn from_program(artifact: &CompiledProgram) -> Self {
         let mut names = std::collections::BTreeSet::new();
         for instruction in &artifact.instructions {
@@ -415,11 +430,37 @@ impl VariantTags {
                     .push(index);
             }
         }
+        let mut constants = Vec::new();
+        let mut constant_ids = HashMap::new();
+        for (pc, instruction) in artifact.instructions.iter().enumerate() {
+            if let Instruction::Push(value @ (Value::Str(_) | Value::TypeTag(_))) = instruction {
+                constant_ids.insert(pc, constants.len() as u64);
+                constants.push(value.clone());
+            }
+        }
         Self {
             names,
             by_name,
             enum_variants,
+            constants,
+            constant_ids,
         }
+    }
+
+    /// The slot for the operand of the `Push` at `pc`, if generated code can
+    /// hold it.
+    fn push_slot(&self, pc: usize, value: &Value) -> Option<JitSlot> {
+        scalar_constant_slot(value).or_else(|| {
+            Some(JitSlot {
+                tag: constant_tag(value)?,
+                payload: CONSTANT_PAYLOAD | *self.constant_ids.get(&pc)?,
+            })
+        })
+    }
+
+    fn constant(&self, payload: u64) -> Option<&Value> {
+        let id = usize::try_from(payload & !CONSTANT_PAYLOAD).ok()?;
+        self.constants.get(id)
     }
 
     fn slot_tag(&self, name: &str) -> Option<u64> {
@@ -725,7 +766,7 @@ pub(crate) enum JitPlanState {
 
 pub(crate) struct JitState {
     plans: BTreeMap<usize, Arc<FunctionPlan>>,
-    variant_tags: VariantTags,
+    tables: ProgramTables,
     candidates: BTreeMap<usize, Candidate>,
     aot_entries: BTreeSet<usize>,
     compiler: Option<JitCompiler>,
@@ -746,7 +787,7 @@ impl JitState {
     ) -> Result<Self, String> {
         crate::bytecode::validate(artifact)
             .map_err(|_| "bytecode verification failed".to_owned())?;
-        let variant_tags = VariantTags::from_program(artifact);
+        let tables = ProgramTables::from_program(artifact);
         let plans = analyze_program(artifact);
         if plans.is_empty() {
             return Err("no synchronous function is eligible for JIT compilation".into());
@@ -776,7 +817,7 @@ impl JitState {
         }
         Ok(Self {
             plans,
-            variant_tags,
+            tables,
             candidates,
             aot_entries: BTreeSet::new(),
             compiler: Some(compiler),
@@ -821,7 +862,7 @@ impl JitState {
         }
         Ok(Self {
             plans,
-            variant_tags: VariantTags::from_program(artifact),
+            tables: ProgramTables::from_program(artifact),
             candidates,
             aot_entries,
             compiler,
@@ -913,7 +954,7 @@ impl JitState {
         };
         let mut runtime = JitExecutionContext::new(
             artifact,
-            &self.variant_tags,
+            &self.tables,
             JitCallableSource {
                 candidates: &self.candidates,
                 plans: &self.plans,
@@ -932,7 +973,7 @@ impl JitState {
         let mut jit_locals = vec![JitSlot::default(); plan.local_count];
         for (index, slot) in jit_locals.iter_mut().enumerate() {
             if let Some(value) = locals.get(bp + index).and_then(Option::as_ref) {
-                *slot = to_slot(value, &mut roots, &self.variant_tags);
+                *slot = to_slot(value, &mut roots, &self.tables);
             }
         }
         if debug && probe_pending {
@@ -940,15 +981,11 @@ impl JitState {
         }
         let mut jit_captures = Vec::with_capacity(captures.len());
         for index in 0..captures.len() {
-            jit_captures.push(to_slot(
-                &captures.get(index)?,
-                &mut roots,
-                &self.variant_tags,
-            ));
+            jit_captures.push(to_slot(&captures.get(index)?, &mut roots, &self.tables));
         }
         let mut jit_stack = vec![JitSlot::default(); plan.max_stack.max(remaining)];
         for (index, value) in stack[operand_base..].iter().enumerate() {
-            jit_stack[index] = to_slot(value, &mut roots, &self.variant_tags);
+            jit_stack[index] = to_slot(value, &mut roots, &self.tables);
         }
         let mut frame = JitFrame {
             locals: jit_locals.as_mut_ptr(),
@@ -1036,7 +1073,7 @@ impl JitState {
             &jit_locals,
             &jit_stack,
             &roots,
-            &self.variant_tags,
+            &self.tables,
             locals,
             bp,
             stack,
@@ -1183,7 +1220,7 @@ impl JitState {
         // leave this function at the call instruction.
         let mut runtime = JitExecutionContext::new(
             artifact,
-            &self.variant_tags,
+            &self.tables,
             JitCallableSource {
                 candidates: &self.candidates,
                 plans: &self.plans,
@@ -1195,12 +1232,12 @@ impl JitState {
         let mut jit_locals = vec![JitSlot::default(); plan.local_count];
         for (index, slot) in jit_locals.iter_mut().enumerate() {
             if let Some(value) = locals.get(bp + index).and_then(Option::as_ref) {
-                *slot = to_slot(value, &mut roots, &self.variant_tags);
+                *slot = to_slot(value, &mut roots, &self.tables);
             }
         }
         let mut jit_stack = vec![JitSlot::default(); plan.max_stack.max(remaining)];
         for (index, value) in stack[operand_base..].iter().enumerate() {
-            jit_stack[index] = to_slot(value, &mut roots, &self.variant_tags);
+            jit_stack[index] = to_slot(value, &mut roots, &self.tables);
         }
         let mut frame = JitFrame {
             locals: jit_locals.as_mut_ptr(),
@@ -1243,7 +1280,7 @@ impl JitState {
             &jit_locals,
             &jit_stack,
             &roots,
-            &self.variant_tags,
+            &self.tables,
             locals,
             bp,
             stack,
@@ -1382,7 +1419,7 @@ impl JitState {
             match self
                 .compiler
                 .as_mut()?
-                .compile(plan, artifact, &self.variant_tags)
+                .compile(plan, artifact, &self.tables)
             {
                 Ok((function, code_size)) => {
                     let actual = nanos(started.elapsed());
@@ -1564,7 +1601,7 @@ impl JitState {
             match self
                 .compiler
                 .as_mut()?
-                .compile(plan, artifact, &self.variant_tags)
+                .compile(plan, artifact, &self.tables)
             {
                 Ok((function, code_size)) => {
                     let actual = nanos(started.elapsed());
@@ -1883,6 +1920,28 @@ fn analyze_program(artifact: &CompiledProgram) -> BTreeMap<usize, Arc<FunctionPl
         .into_iter()
         .map(|(entry, plan)| (entry, Arc::new(plan)))
         .collect()
+}
+
+/// The functions among `names` that exceed a size limit of native code, or are
+/// otherwise ineligible for it. Functions absent from the artifact fit.
+pub(crate) fn functions_over_limits(
+    artifact: &CompiledProgram,
+    names: &BTreeSet<String>,
+) -> Vec<String> {
+    let mut entries = artifact.callables.iter().peekable();
+    let mut oversized = Vec::new();
+    while let Some((&entry, signature)) = entries.next() {
+        let end = entries
+            .peek()
+            .map_or(artifact.instructions.len(), |(next, _)| **next);
+        if let Some(name) = artifact.functions.get(&entry)
+            && names.contains(name)
+            && analyze_function(artifact, entry, end, signature.parameters).is_none()
+        {
+            oversized.push(name.clone());
+        }
+    }
+    oversized
 }
 
 fn analyze_function(
@@ -2220,7 +2279,7 @@ impl JitCompiler {
         &mut self,
         plan: &FunctionPlan,
         artifact: &CompiledProgram,
-        variant_tags: &VariantTags,
+        tables: &ProgramTables,
     ) -> Result<(JitEntry, usize), String> {
         if self.functions >= MAX_JIT_FUNCTIONS {
             return Err("JIT function cache is full".into());
@@ -2243,7 +2302,7 @@ impl JitCompiler {
             &mut builder_context,
             plan,
             artifact,
-            variant_tags,
+            tables,
             self.helpers,
         )?;
         // These environment switches keep expensive diagnostics opt-in and
@@ -2316,7 +2375,7 @@ pub(crate) fn emit_aot_object(
         ObjectBuilder::new(isa, "cog_aot", default_libcall_names()).map_err(|e| e.to_string())?,
     );
     let helpers = JitHelpers::declare(&mut module)?;
-    let variants = VariantTags::from_program(artifact);
+    let variants = ProgramTables::from_program(artifact);
     let mut signature = module.make_signature();
     signature.params.push(AbiParam::new(types::I64));
     signature.returns.push(AbiParam::new(types::I32));
@@ -2423,7 +2482,7 @@ impl JITMemoryProvider for CountingMemoryProvider {
     }
 }
 
-fn to_slot(value: &Value, roots: &mut Vec<Value>, variant_tags: &VariantTags) -> JitSlot {
+fn to_slot(value: &Value, roots: &mut Vec<Value>, tables: &ProgramTables) -> JitSlot {
     match value {
         Value::Int(value) => JitSlot {
             tag: TAG_INT,
@@ -2450,7 +2509,7 @@ fn to_slot(value: &Value, roots: &mut Vec<Value>, variant_tags: &VariantTags) ->
         Value::Str(_) => root_slot(value, roots, TAG_STR),
         Value::Error(_) => root_slot(value, roots, TAG_ERROR),
         Value::Array(_) => root_slot(value, roots, TAG_ARRAY),
-        Value::Variant(name, _) => variant_tags
+        Value::Variant(name, _) => tables
             .slot_tag(name)
             .map(|tag| root_slot(value, roots, tag))
             .unwrap_or_else(|| root_slot(value, roots, TAG_OPAQUE)),
@@ -2495,17 +2554,13 @@ fn rooted_tag_index(tag: u64, base: u64) -> Option<usize> {
     (index < MAX_JIT_ROOTS).then_some(index)
 }
 
-fn from_slot(
-    slot: JitSlot,
-    roots: &[Value],
-    variant_tags: &VariantTags,
-) -> Result<Option<Value>, ()> {
+fn from_slot(slot: JitSlot, roots: &[Value], tables: &ProgramTables) -> Result<Option<Value>, ()> {
     let variant_value = |slot_tag: u64| {
         let index = usize::try_from(slot_tag.checked_sub(TAG_VARIANT_BASE)?).ok()?;
-        if index >= variant_tags.names.len() {
+        if index >= tables.names.len() {
             return None;
         }
-        let expected_name = variant_tags.names.get(index)?;
+        let expected_name = tables.names.get(index)?;
         match roots.get(slot.payload as usize)? {
             value @ Value::Variant(name, _) if name.as_ref() == expected_name => {
                 Some(value.clone())
@@ -2547,6 +2602,14 @@ fn from_slot(
                 _ => return Err(()),
             }
         }
+        TAG_STR if slot.payload & CONSTANT_PAYLOAD != 0 => match tables.constant(slot.payload) {
+            Some(value @ Value::Str(_)) => value.clone(),
+            _ => return Err(()),
+        },
+        TAG_OPAQUE if slot.payload & CONSTANT_PAYLOAD != 0 => match tables.constant(slot.payload) {
+            Some(value @ Value::TypeTag(_)) => value.clone(),
+            _ => return Err(()),
+        },
         TAG_STR => match roots.get(slot.payload as usize) {
             Some(value @ Value::Str(_)) => value.clone(),
             _ => return Err(()),
@@ -2561,7 +2624,7 @@ fn from_slot(
         },
         TAG_OPAQUE => roots.get(slot.payload as usize).ok_or(())?.clone(),
         tag if tag >= TAG_VARIANT_BASE
-            && tag < TAG_VARIANT_BASE.saturating_add(variant_tags.names.len() as u64) =>
+            && tag < TAG_VARIANT_BASE.saturating_add(tables.names.len() as u64) =>
         {
             variant_value(tag).ok_or(())?
         }
@@ -2609,7 +2672,7 @@ fn bigint_from_slot<'a>(slot: JitSlot, roots: &'a [Value]) -> Option<Cow<'a, num
 fn append_owned_value(
     value: Value,
     roots: &mut Vec<Value>,
-    variant_tags: &VariantTags,
+    tables: &ProgramTables,
 ) -> Option<JitSlot> {
     match value {
         Value::Int(value) => Some(JitSlot {
@@ -2656,7 +2719,7 @@ fn append_owned_value(
                 Value::Str(_) => TAG_STR,
                 Value::Error(_) => TAG_ERROR,
                 Value::Array(_) => TAG_ARRAY,
-                Value::Variant(name, _) => variant_tags.slot_tag(name).unwrap_or(TAG_OPAQUE),
+                Value::Variant(name, _) => tables.slot_tag(name).unwrap_or(TAG_OPAQUE),
                 _ => TAG_OPAQUE,
             };
             push_root(value, roots, tag)
@@ -2719,7 +2782,7 @@ unsafe fn jit_bigint_binary_inner(frame: *mut JitFrame, depth: u64, operation: i
         }
     };
     let roots = unsafe { &mut *frame.roots };
-    let Some(slot) = append_owned_value(Value::BigInt(result), roots, &VariantTags::default())
+    let Some(slot) = append_owned_value(Value::BigInt(result), roots, &ProgramTables::default())
     else {
         return false;
     };
@@ -2851,7 +2914,7 @@ unsafe fn jit_runtime_bridge_inner(
                 TAG_INT | TAG_UINT | TAG_FLOAT | TAG_BOOL | TAG_CHAR | TAG_NIL
             )
             && let Some(Value::Array(array)) = roots.get(object.payload as usize)
-            && let Ok(Some(value)) = from_slot(value, roots, context.variant_tags)
+            && let Ok(Some(value)) = from_slot(value, roots, context.tables)
         {
             let started = context.stats.is_some().then(Instant::now);
             // `try_push` validates before mutating, so an error leaves the
@@ -2866,6 +2929,26 @@ unsafe fn jit_runtime_bridge_inner(
                 unsafe { *frame.stack.add(base) = object };
                 return true;
             }
+        }
+    }
+    if matches!(instruction, Instruction::Index) && consumed == 2 {
+        // SAFETY: `Index` consumes two operands and the verified plan keeps
+        // `base..depth` (at most `MAX_STACK`) inside the frame's stack buffer.
+        let (object, key) = unsafe { (*frame.stack.add(base), *frame.stack.add(base + 1)) };
+        let started = context.stats.is_some().then(Instant::now);
+        // Only a successful field read completes here. A missing field, a
+        // borrow conflict, or an Error value goes through the VM bridge, which
+        // reports it.
+        if let Some(value) = read_record_field(object, key, roots, context.tables)
+            && let Some(result) = append_owned_value(value, roots, context.tables)
+        {
+            if let Some(stats) = &mut context.stats {
+                stats.aggregate_ops += 1;
+                stats.bridge_ns += started.map_or(0, |start| nanos(start.elapsed()));
+            }
+            // SAFETY: As above.
+            unsafe { *frame.stack.add(base) = result };
+            return true;
         }
     }
     if matches!(
@@ -2890,7 +2973,7 @@ unsafe fn jit_runtime_bridge_inner(
                     crate::interpreter::array_index(array, index.payload as i64)
                         .ok()
                         .filter(|value| !matches!(value, Value::Error(_)))
-                        .and_then(|value| append_owned_value(value, roots, context.variant_tags))
+                        .and_then(|value| append_owned_value(value, roots, context.tables))
                 } else {
                     let value = unsafe { *frame.stack.add(base + 2) };
                     // Reference writes can constrain array metadata. Dispatch
@@ -2898,7 +2981,7 @@ unsafe fn jit_runtime_bridge_inner(
                     if matches!(
                         value.tag,
                         TAG_INT | TAG_UINT | TAG_FLOAT | TAG_BOOL | TAG_CHAR | TAG_NIL
-                    ) && let Ok(Some(value)) = from_slot(value, roots, context.variant_tags)
+                    ) && let Ok(Some(value)) = from_slot(value, roots, context.tables)
                         && crate::interpreter::array_index_set(array, index.payload as i64, value)
                             .is_ok()
                     {
@@ -2935,7 +3018,7 @@ unsafe fn jit_runtime_bridge_inner(
     }
     for index in base..depth {
         let slot = unsafe { *frame.stack.add(index) };
-        let Ok(Some(value)) = from_slot(slot, roots, context.variant_tags) else {
+        let Ok(Some(value)) = from_slot(slot, roots, context.tables) else {
             arguments.clear();
             context.fallback = Some("invalid-argument-slot");
             return false;
@@ -2971,7 +3054,7 @@ unsafe fn jit_runtime_bridge_inner(
             {
                 original
             } else {
-                append_owned_value(value, roots, context.variant_tags)
+                append_owned_value(value, roots, context.tables)
                     .expect("bridge reserved its result root before dispatch")
             };
             unsafe { *frame.stack.add(base) = slot };
@@ -2990,6 +3073,60 @@ unsafe fn jit_runtime_bridge_inner(
             false
         }
     }
+}
+
+/// Advances a built-in array or string iterator, or reads its current item.
+/// Returns `None` for an invalidated iterator, any other failure, and an Error
+/// item. The VM bridge then repeats the operation, which leaves the iterator in
+/// the same state, and reports it.
+fn step_iterator(
+    slot: JitSlot,
+    advance: bool,
+    roots: &mut Vec<Value>,
+    tables: &ProgramTables,
+) -> Option<JitSlot> {
+    if slot.tag != TAG_OPAQUE {
+        return None;
+    }
+    let Value::Iterator(iterator) = roots.get(usize::try_from(slot.payload).ok()?)? else {
+        return None;
+    };
+    if advance {
+        let advanced = iterator.try_borrow_mut().ok()?.next().ok()?;
+        return Some(JitSlot {
+            tag: TAG_BOOL,
+            payload: u64::from(advanced),
+        });
+    }
+    let item = iterator.try_borrow().ok()?.current().ok()?;
+    if matches!(item, Value::Error(_)) {
+        return None;
+    }
+    append_owned_value(item, roots, tables)
+}
+
+/// The value of a record field named by a constant key, unless reading it
+/// would produce an Error.
+fn read_record_field(
+    object: JitSlot,
+    key: JitSlot,
+    roots: &[Value],
+    tables: &ProgramTables,
+) -> Option<Value> {
+    if object.tag != TAG_OPAQUE || key.tag != TAG_STR || key.payload & CONSTANT_PAYLOAD == 0 {
+        return None;
+    }
+    let Value::Record(record) = roots.get(usize::try_from(object.payload).ok()?)? else {
+        return None;
+    };
+    let Value::Str(name) = tables.constant(key.payload)? else {
+        return None;
+    };
+    record
+        .try_get_field(name)
+        .ok()
+        .flatten()
+        .filter(|value| !matches!(value, Value::Error(_)))
 }
 
 #[unsafe(export_name = "cog_jit_native_call")]
@@ -3075,6 +3212,23 @@ unsafe fn jit_native_call_inner(
     if depth > MAX_STACK || arity > 3 {
         return false;
     }
+    if matches!(import.name(), ITERATOR_NEXT | ITERATOR_CURRENT) {
+        // Advancing changes the iterator, which compiled callees may not do.
+        if arity != 1 || context.call_depth != 0 {
+            return false;
+        }
+        let advance = import.name() == ITERATOR_NEXT;
+        // SAFETY: `base` is the verified operand, and no other borrow of the
+        // roots is active.
+        let (slot, roots) = unsafe { (*frame_ref.stack.add(base), &mut *frame_ref.roots) };
+        let Some(result) = step_iterator(slot, advance, roots, context.tables) else {
+            return false;
+        };
+        context.committed |= advance;
+        // SAFETY: As above.
+        unsafe { *frame_ref.stack.add(base) = result };
+        return true;
+    }
     let roots = unsafe { &*frame_ref.roots };
     if matches!(import.name(), "bytes::get" | "bytes::set") {
         let expected_arity = if import.name() == "bytes::get" { 2 } else { 3 };
@@ -3125,7 +3279,7 @@ unsafe fn jit_native_call_inner(
     let mut arguments = std::array::from_fn::<_, 3, _>(|_| Value::Nil);
     for index in base..depth {
         let slot = unsafe { *frame_ref.stack.add(index) };
-        let Ok(Some(value)) = from_slot(slot, roots, context.variant_tags) else {
+        let Ok(Some(value)) = from_slot(slot, roots, context.tables) else {
             return false;
         };
         arguments[index - base] = value;
@@ -3141,7 +3295,7 @@ unsafe fn jit_native_call_inner(
         _ => return false,
     };
     let roots = unsafe { &mut *frame_ref.roots };
-    let Some(slot) = append_owned_value(result, roots, context.variant_tags) else {
+    let Some(slot) = append_owned_value(result, roots, context.tables) else {
         return false;
     };
     unsafe { *frame_ref.stack.add(base) = slot };
@@ -3422,7 +3576,7 @@ unsafe fn invoke_compiled_callee(
     if bridged && CalleeBackoff::update(callable.backoff, CalleeBackoff::skip_call) {
         return None;
     }
-    let variant_tags = unsafe { (*context_ptr).variant_tags };
+    let tables = unsafe { (*context_ptr).tables };
     {
         // SAFETY: `roots` outlives the invocation; only shared reads happen here.
         let roots = unsafe { &*frame.roots };
@@ -3443,7 +3597,7 @@ unsafe fn invoke_compiled_callee(
                 for (index, argument) in arguments.iter_mut().take(arity).enumerate() {
                     // SAFETY: Within the caller's verified argument operands.
                     let slot = unsafe { *frame.stack.add(base + index) };
-                    match from_slot(slot, roots, variant_tags) {
+                    match from_slot(slot, roots, tables) {
                         Ok(Some(Value::Error(_))) | Ok(None) | Err(()) => return None,
                         Ok(Some(value)) => *argument = value,
                     }
@@ -3484,7 +3638,7 @@ unsafe fn invoke_compiled_callee(
             let roots = unsafe { &mut *frame.roots };
             for index in 0..capture_count {
                 let value = captures.get(index)?;
-                child.captures.push(to_slot(&value, roots, variant_tags));
+                child.captures.push(to_slot(&value, roots, tables));
             }
             child.frame.captures = child.captures.as_mut_ptr();
             child.frame.capture_count = capture_count as u64;
@@ -3518,7 +3672,7 @@ unsafe fn invoke_compiled_callee(
             return Some(Ok(result_slot));
         }
         let roots = unsafe { &*frame.roots };
-        let Ok(Some(result)) = from_slot(result_slot, roots, variant_tags) else {
+        let Ok(Some(result)) = from_slot(result_slot, roots, tables) else {
             return None;
         };
         let type_matches = callable
@@ -3534,7 +3688,7 @@ unsafe fn invoke_compiled_callee(
     }
     let result = result.and_then(|result| match result {
         Ok(slot) => Some(slot),
-        Err(value) => append_owned_value(value, unsafe { &mut *frame.roots }, variant_tags),
+        Err(value) => append_owned_value(value, unsafe { &mut *frame.roots }, tables),
     });
     if bridged {
         CalleeBackoff::update(callable.backoff, |backoff| backoff.record(result.is_some()));
@@ -3595,7 +3749,7 @@ fn restore_frame(
     jit_locals: &[JitSlot],
     jit_stack: &[JitSlot],
     roots: &[Value],
-    variant_tags: &VariantTags,
+    tables: &ProgramTables,
     locals: &mut Vec<Option<Value>>,
     bp: usize,
     stack: &mut Vec<Value>,
@@ -3619,12 +3773,12 @@ fn restore_frame(
         .try_reserve_exact(jit_locals.len())
         .map_err(|_| ())?;
     for slot in jit_locals.iter().copied() {
-        restored_locals.push(from_slot(slot, roots, variant_tags)?);
+        restored_locals.push(from_slot(slot, roots, tables)?);
     }
     let mut restored_stack = Vec::new();
     restored_stack.try_reserve_exact(depth).map_err(|_| ())?;
     for slot in jit_stack.iter().copied().take(depth) {
-        restored_stack.push(from_slot(slot, roots, variant_tags)?.ok_or(())?);
+        restored_stack.push(from_slot(slot, roots, tables)?.ok_or(())?);
     }
 
     let local_end = bp.checked_add(plan.local_count).ok_or(())?;
@@ -3715,7 +3869,7 @@ fn save_profile(path: &Path, profile: &ProfileFile) -> io::Result<()> {
 fn jit_reachable_pcs(
     plan: &FunctionPlan,
     artifact: &CompiledProgram,
-    variant_tags: &VariantTags,
+    tables: &ProgramTables,
 ) -> Vec<bool> {
     let count = plan.end - plan.entry;
     let mut reachable = vec![false; count];
@@ -3735,9 +3889,7 @@ fn jit_reachable_pcs(
         };
         let next = (pc + 1 < plan.end).then_some(pc + 1);
         let successors: Vec<usize> = match instruction {
-            Instruction::Push(value) if constant_slot(value).is_some() => {
-                next.into_iter().collect()
-            }
+            Instruction::Push(value) if constant_tag(value).is_some() => next.into_iter().collect(),
             Instruction::Load(_)
             | Instruction::LoadCapture(_)
             | Instruction::Store(_)
@@ -3779,8 +3931,7 @@ fn jit_reachable_pcs(
                 next.into_iter().collect()
             }
             Instruction::IsType(value_type)
-                if type_tag(value_type).is_some()
-                    || variant_tags.variant_tags(value_type).is_some() =>
+                if type_tag(value_type).is_some() || tables.variant_tags(value_type).is_some() =>
             {
                 next.into_iter().collect()
             }
@@ -3811,7 +3962,7 @@ fn jit_reachable_pcs(
 
 fn jit_instruction_is_linear(instruction: &Instruction, known_load_tag: Option<u64>) -> bool {
     match instruction {
-        Instruction::Push(value) => constant_slot(value).is_some(),
+        Instruction::Push(value) => constant_tag(value).is_some(),
         Instruction::Load(_) => known_load_tag.is_some(),
         Instruction::Store(_)
         | Instruction::Dup
@@ -4051,7 +4202,7 @@ fn jit_type_state_after(
     next.stack.truncate(retained);
     match instruction {
         Instruction::Push(value) => {
-            next.stack.push(constant_slot(value).map(|slot| slot.tag));
+            next.stack.push(constant_tag(value));
         }
         Instruction::Load(index) => {
             next.stack.push(*state.locals.get(*index)?);
@@ -4276,7 +4427,7 @@ fn lower_function(
     builder_context: &mut FunctionBuilderContext,
     plan: &FunctionPlan,
     artifact: &CompiledProgram,
-    variant_tags: &VariantTags,
+    tables: &ProgramTables,
     helpers: JitHelpers,
 ) -> Result<(), String> {
     let mut builder = FunctionBuilder::new(&mut context.func, builder_context);
@@ -4315,7 +4466,7 @@ fn lower_function(
         dirty: builder.declare_var(types::I8),
         exit_block,
     };
-    let reachable = jit_reachable_pcs(plan, artifact, variant_tags);
+    let reachable = jit_reachable_pcs(plan, artifact, tables);
     let type_states = infer_jit_type_states(plan, artifact);
     let block_starts = jit_bytecode_block_starts(plan, artifact, &reachable, &type_states);
     let mut blocks = HashMap::new();
@@ -4473,7 +4624,7 @@ fn lower_function(
         let next = block_for_pc.get(&(pc + 1)).copied();
         match &artifact.instructions[pc] {
             Instruction::Push(value) => {
-                if let Some(slot) = constant_slot(value) {
+                if let Some(slot) = tables.push_slot(pc, value) {
                     store_stack_const(&mut builder, &local_state, depth, slot);
                     continue_linear_block(&mut builder, bytecode_block, next, "push fallthrough")?;
                 } else {
@@ -4695,7 +4846,11 @@ fn lower_function(
                     let specialized = import.is_some_and(|import| {
                         matches!(
                             import.name(),
-                            "bytes::get" | "bytes::set" | "str::to_bigint"
+                            "bytes::get"
+                                | "bytes::set"
+                                | "str::to_bigint"
+                                | ITERATOR_NEXT
+                                | ITERATOR_CURRENT
                         )
                     });
                     let (argument, helper) = if specialized {
@@ -4859,7 +5014,7 @@ fn lower_function(
                         },
                         next,
                         value_type,
-                        variant_tags,
+                        tables,
                     )?;
                 } else {
                     emit_exit(
@@ -5011,9 +5166,9 @@ fn emit_variant_type_test(
     site: JitSite,
     next: Option<cranelift_codegen::ir::Block>,
     value_type: &ValueType,
-    variant_tags: &VariantTags,
+    tables: &ProgramTables,
 ) -> Result<(), String> {
-    let Some(expected_tags) = variant_tags.variant_tags(value_type) else {
+    let Some(expected_tags) = tables.variant_tags(value_type) else {
         emit_exit(
             builder,
             frame,
@@ -5097,7 +5252,17 @@ fn type_tag(value_type: &ValueType) -> Option<u64> {
     })
 }
 
-fn constant_slot(value: &Value) -> Option<JitSlot> {
+/// The slot tag of a constant that generated code can push.
+fn constant_tag(value: &Value) -> Option<u64> {
+    match value {
+        Value::Str(_) => Some(TAG_STR),
+        Value::TypeTag(_) => Some(TAG_OPAQUE),
+        value => scalar_constant_slot(value).map(|slot| slot.tag),
+    }
+}
+
+/// Constants whose slot carries the whole value.
+fn scalar_constant_slot(value: &Value) -> Option<JitSlot> {
     Some(match value {
         Value::Int(value) => JitSlot {
             tag: TAG_INT,
@@ -7360,6 +7525,89 @@ fn main() -> nil {}
     }
 
     #[test]
+    fn native_iterator_steps_leave_failures_for_the_vm() {
+        use crate::heap::HeapRef;
+        use crate::value::{ArrayValue, IteratorValue};
+        use std::cell::RefCell;
+
+        let tables = ProgramTables::default();
+        let array = HeapRef::try_new(
+            ArrayValue::new(vec![
+                Value::Int(7),
+                Value::Error(Box::new(crate::error::RuntimeError::DivisionByZero)),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+        let iterator = IteratorValue::new(Value::Array(array.clone())).unwrap();
+        let iterator = Value::Iterator(HeapRef::try_new(RefCell::new(iterator)).unwrap());
+        let mut roots = Vec::new();
+        let slot = to_slot(&iterator, &mut roots, &tables);
+        let step = |advance, roots: &mut Vec<Value>| {
+            step_iterator(slot, advance, roots, &tables).map(|slot| (slot.tag, slot.payload))
+        };
+
+        // No current item before the first advance.
+        assert_eq!(step(false, &mut roots), None);
+        assert_eq!(step(true, &mut roots), Some((TAG_BOOL, 1)));
+        assert_eq!(step(false, &mut roots), Some((TAG_INT, 7)));
+        assert_eq!(step(true, &mut roots), Some((TAG_BOOL, 1)));
+        // An Error item is read by the VM, which records its trace.
+        assert_eq!(step(false, &mut roots), None);
+        assert_eq!(roots.len(), 1);
+        // Repeating a failed advance reports the same failure.
+        array.try_push(Value::Int(1), false).unwrap();
+        assert_eq!(step(true, &mut roots), None);
+        assert_eq!(step(true, &mut roots), None);
+        let Value::Iterator(iterator) = &iterator else {
+            unreachable!()
+        };
+        assert!(iterator.borrow_mut().next().is_err());
+    }
+
+    #[test]
+    fn constant_slots_restore_the_instruction_operands_without_roots() {
+        let artifact = CompiledProgram {
+            instructions: vec![
+                Instruction::Push(Value::Str("field".into())),
+                Instruction::Push(Value::TypeTag("@struct::Point".into())),
+                Instruction::Return,
+            ],
+            ..CompiledProgram::default()
+        };
+        let tables = ProgramTables::from_program(&artifact);
+        let slot = |pc: usize| {
+            let Instruction::Push(value) = &artifact.instructions[pc] else {
+                panic!("expected a push");
+            };
+            (tables.push_slot(pc, value).unwrap(), value)
+        };
+        for pc in [0, 1] {
+            let (slot, operand) = slot(pc);
+            match (from_slot(slot, &[], &tables).unwrap().unwrap(), operand) {
+                (Value::Str(restored), Value::Str(expected))
+                | (Value::TypeTag(restored), Value::TypeTag(expected)) => {
+                    assert!(Rc::ptr_eq(&restored, expected));
+                }
+                other => panic!("constant changed kind: {other:?}"),
+            }
+        }
+        // A tag that disagrees with the constant, or an unknown id, is an
+        // invalid native frame.
+        let (string, _) = slot(0);
+        let wrong_kind = JitSlot {
+            tag: TAG_OPAQUE,
+            ..string
+        };
+        assert!(from_slot(wrong_kind, &[], &tables).is_err());
+        let unknown = JitSlot {
+            tag: TAG_STR,
+            payload: CONSTANT_PAYLOAD | 2,
+        };
+        assert!(from_slot(unknown, &[], &tables).is_err());
+    }
+
+    #[test]
     fn jit_bytecode_blocks_coalesce_linear_instructions() {
         let artifact = CompiledProgram {
             instructions: vec![
@@ -7476,7 +7724,7 @@ fn main() -> nil {}
             };
 
         let supported = artifact_with_variants(MAX_JIT_ENUM_VARIANTS);
-        let supported_tags = VariantTags::from_program(&supported);
+        let supported_tags = ProgramTables::from_program(&supported);
         assert_eq!(
             supported_tags
                 .variant_tags(&ValueType::Enum(std::rc::Rc::from("Signal")))
@@ -7485,14 +7733,14 @@ fn main() -> nil {}
         );
 
         let too_large = artifact_with_variants(MAX_JIT_ENUM_VARIANTS + 1);
-        let too_large_tags = VariantTags::from_program(&too_large);
+        let too_large_tags = ProgramTables::from_program(&too_large);
         assert!(
             too_large_tags
                 .variant_tags(&ValueType::Enum(std::rc::Rc::from("Signal")))
                 .is_none()
         );
         assert!(
-            VariantTags::default()
+            ProgramTables::default()
                 .variant_tags(&ValueType::Variant(std::rc::Rc::from("External::Value")))
                 .is_none()
         );
@@ -7595,7 +7843,7 @@ fn main() -> nil {}
         let (compiler, _) = JitCompiler::new().expect("native JIT should initialize");
         let mut state = JitState {
             plans: BTreeMap::from([(entry, Arc::new(plan)), (stale_entry, Arc::new(stale_plan))]),
-            variant_tags: VariantTags::default(),
+            tables: ProgramTables::default(),
             candidates,
             aot_entries: BTreeSet::new(),
             compiler: Some(compiler),
@@ -7672,7 +7920,7 @@ fn main() -> nil {}
         let (compiler, _) = JitCompiler::new().expect("native JIT should initialize");
         let state = JitState {
             plans: BTreeMap::from([(entry, Arc::new(plan))]),
-            variant_tags: VariantTags::default(),
+            tables: ProgramTables::default(),
             candidates,
             aot_entries: BTreeSet::new(),
             compiler: Some(compiler),
@@ -7723,7 +7971,7 @@ ret
         jit.compiler
             .as_mut()
             .unwrap()
-            .compile(plan, &artifact, &jit.variant_tags)
+            .compile(plan, &artifact, &jit.tables)
             .unwrap();
         jit.candidates.insert(
             entry,
@@ -7938,7 +8186,7 @@ ret
             .compiler
             .as_mut()
             .unwrap()
-            .compile(&plan, artifact, &jit.variant_tags)
+            .compile(&plan, artifact, &jit.tables)
             .unwrap();
         let candidate = jit.candidates.get_mut(&entry).unwrap();
         candidate.profile.total_calls = HOT_CALL_THRESHOLD;

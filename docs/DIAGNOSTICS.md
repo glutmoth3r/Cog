@@ -42,7 +42,8 @@ When the compiler inlines a function, its body keeps a logical frame. The
 trace names the inlined function at the failing coordinate and marks it
 `(inlined)`. The next frame is its caller at the call expression. Both frames
 refer to the same bytecode instruction, and inlining does not otherwise
-change the function and location sequence. Function names are module
+change the origin and caller sequence. An inlined call has no return of its
+own, so the propagation list has no step for it. Function names are module
 qualified, as in the example below, when the CLI builds a file or project.
 `ErrorTraceFrame` has an `inlined` boolean, and the serialized record always
 includes it (`false` for ordinary frames).
