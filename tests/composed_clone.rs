@@ -863,7 +863,11 @@ fn every_derived_field_must_be_clone() {
         "use clone::Clone; struct P[T: type] { value: T }\n\
          extend[T: type + Clone] P[T] with Clone; struct Q { x: int }\n\
          fn main() { const a = [P(Q(1))].clone(); }",
-        &["`P[Q]` does not implement `Clone`"],
+        &[
+            "`Q` does not implement `Clone`",
+            "`P[Q]` is `Clone` only when `Q` is",
+            "extend Q with Clone;",
+        ],
     );
 }
 
@@ -1077,4 +1081,130 @@ fn positions_of_one_traversal_that_share_a_copy_alias_each_other() {
         ),
         &["cannot mutate through const/read-only access"],
     );
+}
+
+#[test]
+fn an_unsatisfied_derive_bound_names_the_type_argument_at_fault() {
+    let declarations = r#"
+        use clone::Clone;
+        use eq::Eq;
+        struct F { x: int }
+        struct B[T: type] { v: T }
+        extend[T: type + Clone] B[T] with Clone;
+    "#;
+    let derive_f = "derive it with `extend F with Clone;`";
+    for (body, blamed, by) in [
+        (
+            "fn main() { const a = [B(F(1))].clone(); }",
+            "`F`",
+            "`B[F]`",
+        ),
+        (
+            "fn main() { const a = (1, [B(B(F(1)))]).clone(); }",
+            "`F`",
+            "`B[F]`",
+        ),
+        (
+            "fn main() { const a = [B([F(1)])].clone(); }",
+            "`F`",
+            "`B[F[]]`",
+        ),
+        (
+            "fn main() { const x: B[F]? = B(F(1)); const a = [x].clone(); }",
+            "`F`",
+            "`B[F]`",
+        ),
+        (
+            "struct P[A: type, C: type] { a: A, c: C } \
+             extend[A: type + Clone, C: type + Clone] P[A, C] with Clone; \
+             fn main() { const a = [P(1, F(2))].clone(); }",
+            "`F`",
+            "`P[int, F]`",
+        ),
+        (
+            "struct C[T: type] { v: T } \
+             extend[T: type + Clone] C[T] with Clone { fn clone(self) -> C[T] { self } } \
+             fn main() { const a = [C(F(1))].clone(); }",
+            "`F`",
+            "`C[F]`",
+        ),
+    ] {
+        let error = rejects(&format!("{declarations} {body}"));
+        let message = format!("{blamed} does not implement `Clone`");
+        assert!(error.contains(&message), "{body}: {error}");
+        let note = format!("{by} is `Clone` only when {blamed} is");
+        assert!(error.contains(&note), "{body}: {error}");
+        assert!(error.contains(derive_f), "{body}: {error}");
+        // The derive of the generic struct already exists.
+        assert!(!error.contains("T: type + Clone] "), "{body}: {error}");
+    }
+
+    // A derived field names the argument too.
+    let error = rejects(&format!(
+        "{declarations} struct W {{ b: B[F] }} extend W with Clone; fn main() {{}}"
+    ));
+    assert_rejects_text(
+        &error,
+        &[
+            "field `b` of type `B[F]` does not implement `Clone`",
+            "`B[F]` is `Clone` only when `F` is",
+            derive_f,
+        ],
+    );
+    // So does a derive checked from the bounds of its template.
+    let error = rejects(&format!(
+        "{declarations} struct W[T: type] {{ b: B[T] }} extend[T: type] W[T] with Clone; \
+         fn main() {{}}"
+    ));
+    assert_rejects_text(
+        &error,
+        &[
+            "`B[T]` is `Clone` only when `T` is",
+            "add a `+ Clone` bound to the type parameter",
+        ],
+    );
+}
+
+#[test]
+fn clone_help_does_not_suggest_a_derive_that_already_exists() {
+    let declarations = r#"
+        use clone::Clone;
+        use eq::Eq;
+        struct F { x: int }
+    "#;
+    // Another bound of the implementation fails.
+    let error = rejects(&format!(
+        "{declarations} struct D[T: type] {{ v: T }} \
+         extend[T: type + Clone + Eq[T]] D[T] with Clone; extend F with Clone; \
+         fn main() {{ const a = [D(F(1))].clone(); }}"
+    ));
+    assert_rejects_text(
+        &error,
+        &[
+            "`D[F]` does not implement `Clone`",
+            "its `Clone` implementation requires `F` to implement `eq::Eq[F]`",
+            "implement `eq::Eq[F]` for `F`",
+        ],
+    );
+    assert!(!error.contains("derive it with"), "{error}");
+    // The implementation covers other type arguments only.
+    let error = rejects(&format!(
+        "{declarations} struct S[T: type] {{ v: T }} extend S[int] with Clone; \
+         fn main() {{ const a = [S(F(1))].clone(); }}"
+    ));
+    assert_rejects_text(
+        &error,
+        &[
+            "`S[F]` does not implement `Clone`",
+            "`clone::Clone` is implemented for `S[int]`, which does not cover `S[F]`",
+        ],
+    );
+    assert!(!error.contains("derive it with"), "{error}");
+}
+
+#[track_caller]
+fn assert_rejects_text(error: &str, expected: &[&str]) {
+    for part in expected {
+        assert!(error.contains(part), "missing {part:?} in:\n{error}");
+    }
 }

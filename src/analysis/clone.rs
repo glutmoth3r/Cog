@@ -33,6 +33,15 @@ impl CloneLeaf {
     }
 }
 
+/// What keeps a type from being `Clone`.
+struct Blame {
+    /// The innermost part without `Clone`.
+    part: Type,
+    /// The innermost struct whose bounded implementation needs `part` to be
+    /// `Clone`.
+    required_by: Option<Type>,
+}
+
 /// Why a type has no plan.
 enum Uncloneable {
     /// This part of the type implements no `Clone`.
@@ -131,17 +140,111 @@ impl<'a> Checker<'a> {
         Some(Type::Enum(*id, parent.to_owned()))
     }
 
-    /// The first part of a type that is not `Clone`.
-    fn uncloneable_part(&self, ty: &Type) -> Type {
+    /// Follows the first part that is not `Clone` into containers and into
+    /// type arguments that a `Clone` implementation requires to be `Clone`.
+    /// Each step takes a part of the type, so the walk ends.
+    fn clone_blame(&self, ty: &Type) -> Blame {
         let parts: &[Type] = match ty {
             Type::Array(element) | Type::Nullable(element) => std::slice::from_ref(element),
             Type::Tuple(items) => items,
             _ => &[],
         };
-        parts
+        if let Some(part) = parts
             .iter()
             .find(|part| !self.implements_trait(part, CLONE_TRAIT, &[]))
-            .map_or_else(|| ty.clone(), |part| self.uncloneable_part(part))
+        {
+            return self.clone_blame(part);
+        }
+        match self.unsatisfied_clone_bound(ty) {
+            Some((argument, bound, _)) if bound == CLONE_TRAIT => {
+                let mut blame = self.clone_blame(&argument);
+                blame.required_by.get_or_insert_with(|| ty.clone());
+                blame
+            }
+            _ => Blame {
+                part: ty.clone(),
+                required_by: None,
+            },
+        }
+    }
+
+    /// For a struct that a generic `Clone` implementation matches but does not
+    /// cover: the first type argument failing a bound, the trait of that bound
+    /// and its source spelling for this argument.
+    fn unsatisfied_clone_bound(&self, ty: &Type) -> Option<(Type, String, String)> {
+        let ty = ty.non_nil();
+        if !matches!(ty, Type::Struct(..)) || self.implements_trait(&ty, CLONE_TRAIT, &[]) {
+            return None;
+        }
+        for extension in &self.generic_trait_implementations {
+            if extension.trait_name.as_deref() != Some(CLONE_TRAIT) {
+                continue;
+            }
+            let parameters = extension
+                .type_params
+                .iter()
+                .map(|parameter| parameter.name.as_str())
+                .collect();
+            let mut substitutions = HashMap::new();
+            if !match_extension_type(&extension.target, &ty, &parameters, &mut substitutions) {
+                continue;
+            }
+            for parameter in &extension.type_params {
+                let Some(argument) = substitutions.get(&parameter.name) else {
+                    continue;
+                };
+                for bound in &parameter.bounds {
+                    let Some(arguments) = bound
+                        .arguments
+                        .iter()
+                        .map(|argument| self.concrete_annotation(argument, &substitutions, &ty))
+                        .collect::<Option<Vec<_>>>()
+                    else {
+                        continue;
+                    };
+                    if self.implements_trait(argument, &bound.name, &arguments) {
+                        continue;
+                    }
+                    let mut spelling = bound.display();
+                    if !arguments.is_empty() {
+                        spelling.truncate(spelling.find('[').unwrap_or(spelling.len()));
+                        let arguments: Vec<_> = arguments.iter().map(Type::display).collect();
+                        spelling = format!("{spelling}[{}]", arguments.join(", "));
+                    }
+                    return Some((argument.clone(), bound.name.clone(), spelling));
+                }
+            }
+        }
+        None
+    }
+
+    /// The targets of the `Clone` implementations written for a struct.
+    fn clone_targets(&self, id: usize, symbol: &str) -> Vec<String> {
+        let concrete = self
+            .trait_implementations
+            .keys()
+            .filter(|(target, name, _)| {
+                name == CLONE_TRAIT && matches!(target, Type::Struct(other, ..) if *other == id)
+            })
+            .map(|(target, ..)| target.display());
+        let generic = self
+            .generic_trait_implementations
+            .iter()
+            .filter(|extension| extension.trait_name.as_deref() == Some(CLONE_TRAIT))
+            .filter(|extension| {
+                matches!(
+                    &extension.target.kind,
+                    TypeKind::ResolvedApplied { symbol: target, .. } if target == symbol
+                ) || matches!(
+                    &extension.target.kind,
+                    TypeKind::Applied { source, .. }
+                        if symbol == source || symbol.ends_with(&format!("::{source}"))
+                )
+            })
+            .map(|extension| extension.target.display());
+        let mut targets: Vec<_> = concrete.chain(generic).collect();
+        targets.sort();
+        targets
     }
 
     /// Checks `.clone()` on a value whose copy the compiler composes.
@@ -194,7 +297,7 @@ impl<'a> Checker<'a> {
             } else if self.implements_trait(&ty, CLONE_TRAIT, &[]) {
                 Ok(CloneShape::Scalar)
             } else {
-                Err(Uncloneable::Part(self.uncloneable_part(&ty)))
+                Err(Uncloneable::Part(ty.clone()))
             };
             match shape {
                 Ok(shape) => fields.push((field.name.clone(), shape)),
@@ -337,6 +440,24 @@ impl<'a> Checker<'a> {
     pub(super) fn clone_help(&self, ty: &Type) -> Option<String> {
         match ty {
             Type::Struct(id, symbol, _) => {
+                if let Some((argument, required, bound)) = self.unsatisfied_clone_bound(ty) {
+                    return if required == CLONE_TRAIT {
+                        // A part of the type, so the recursion ends.
+                        self.clone_help(&argument)
+                    } else {
+                        let argument = argument.display();
+                        Some(format!("implement `{bound}` for `{argument}`"))
+                    };
+                }
+                // A derive would overlap an implementation for other arguments.
+                let targets = self.clone_targets(*id, symbol);
+                if !targets.is_empty() {
+                    return Some(format!(
+                        "`clone::Clone` is implemented for `{}`, which does not cover `{}`",
+                        targets.join("`, `"),
+                        ty.display()
+                    ));
+                }
                 let name = Type::Struct(*id, symbol.clone(), Vec::new()).display();
                 let parameters: Vec<_> = self
                     .struct_parameters
@@ -368,7 +489,8 @@ impl<'a> Checker<'a> {
     }
 
     fn reject_clone(&mut self, receiver: &Type, part: &Type, span: Option<&SourceSpan>) {
-        let part = part.non_nil();
+        let blame = self.clone_blame(part);
+        let part = blame.part.non_nil();
         if part == Type::Poison {
             return;
         }
@@ -381,10 +503,34 @@ impl<'a> Checker<'a> {
             ),
             span.cloned().or_else(|| self.location.clone()),
         );
+        for note in self.clone_notes(&blame) {
+            diagnostic = diagnostic.note(note);
+        }
         if let Some(help) = self.clone_help(&part) {
             diagnostic = diagnostic.help(help);
         }
         self.diagnostics.push(diagnostic);
+    }
+
+    /// Why implementations leave a blamed part uncovered.
+    fn clone_notes(&self, blame: &Blame) -> Vec<String> {
+        // A probed template spells its type parameters as the source does.
+        let name = |ty: &Type| ty.display().replace(PARAMETER_MARK, "");
+        let mut notes = Vec::new();
+        if let Some(required_by) = &blame.required_by {
+            notes.push(format!(
+                "`{}` is `Clone` only when `{}` is",
+                name(&required_by.non_nil()),
+                name(&blame.part.non_nil())
+            ));
+        }
+        if let Some((argument, _, bound)) = self.unsatisfied_clone_bound(&blame.part) {
+            notes.push(format!(
+                "its `Clone` implementation requires `{}` to implement `{bound}`",
+                name(&argument)
+            ));
+        }
+        notes
     }
 
     fn reject_derived_field(
@@ -395,7 +541,8 @@ impl<'a> Checker<'a> {
         part: &Type,
         span: Option<&SourceSpan>,
     ) {
-        let part = part.non_nil();
+        let blame = self.clone_blame(part);
+        let part = blame.part.non_nil();
         let help = if *ty == Type::Dynamic {
             Some("annotate the field with a type that implements `Clone`".to_owned())
         } else if self.probed_parameter(&part).is_some() {
@@ -414,6 +561,9 @@ impl<'a> Checker<'a> {
             ),
             span.cloned().or_else(|| self.location.clone()),
         );
+        for note in self.clone_notes(&blame) {
+            diagnostic = diagnostic.note(note);
+        }
         if let Some(help) = help {
             diagnostic = diagnostic.help(help);
         }

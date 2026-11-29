@@ -960,7 +960,8 @@ Nothing is derived without the declaration. A derive belongs to the module that
 declares the struct, and every field type must be `Clone`; a generic derive must
 state the bounds that make its fields `Clone`, such as `[T: type + Clone]`. The
 derived method reads private fields and does not run field defaults. Other traits
-cannot be derived.
+cannot be derived. When a bounded implementation such as the one for `Stack` does
+not cover a type argument, the diagnostic names that argument.
 
 Cloning an array, a tuple, or a struct with a derived `Clone` works as follows:
 
