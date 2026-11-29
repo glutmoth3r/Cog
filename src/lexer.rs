@@ -143,9 +143,9 @@ fn parse_bigint(lex: &mut logos::Lexer<Token>) -> Result<BigInt, LexError> {
 // Pieces up to this size use the library's direct, quadratic conversion.
 const DECIMAL_LEAF_DIGITS: usize = 2048;
 
-/// Converts unsigned decimal digits by halves, so that a long literal costs a few
+/// Converts unsigned decimal digits by halves, so that a long number costs a few
 /// large multiplications instead of one pass over the number per digit group.
-fn decimal_bigint(digits: &[u8]) -> Option<BigInt> {
+pub(crate) fn decimal_bigint(digits: &[u8]) -> Option<BigInt> {
     if !digits.iter().all(u8::is_ascii_digit) || digits.is_empty() {
         return None;
     }

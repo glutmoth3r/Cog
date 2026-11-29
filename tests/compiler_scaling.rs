@@ -243,6 +243,25 @@ fn many_digit_separators_do_not_overflow_the_stack() {
 }
 
 #[test]
+fn long_json_integers_keep_their_exact_signed_values() {
+    // Long enough for the decimal conversion to split the digits several times.
+    let digits = "9182736450".repeat(900);
+    let output = run(&format!(
+        r#"
+        use json;
+        fn main() {{
+            const text = "[{digits},-{digits},-9223372036854775809,18446744073709551616]";
+            io::println(json::stringify(json::parse(text)!!)!!);
+        }}
+        "#
+    ));
+    assert_eq!(
+        output,
+        format!("[{digits},-{digits},-9223372036854775809,18446744073709551616]\n")
+    );
+}
+
+#[test]
 fn large_bigint_constant_chains_are_computed_at_run_time() {
     let mut body = String::from("const a0: bigint = 99999999999999999999;\n");
     for index in 1..30 {

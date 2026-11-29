@@ -557,7 +557,13 @@ fn parse_json_number<E: serde::de::Error>(raw: &str) -> Result<Value, E> {
             .then_some(Value::Float(value))
             .ok_or_else(|| E::custom(OVERFLOW));
     }
-    let number = raw.parse::<BigInt>().map_err(|_| E::custom(OVERFLOW))?;
+    let (negative, digits) = match raw.strip_prefix('-') {
+        Some(digits) => (true, digits),
+        None => (false, raw),
+    };
+    let magnitude =
+        crate::lexer::decimal_bigint(digits.as_bytes()).ok_or_else(|| E::custom(OVERFLOW))?;
+    let number = if negative { -magnitude } else { magnitude };
     if let Some(value) = number.to_i64() {
         Ok(Value::Int(value))
     } else if let Some(value) = number.to_u64() {
