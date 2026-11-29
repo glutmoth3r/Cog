@@ -77,9 +77,13 @@ pub(crate) fn type_compatible(expected: &Type, actual: &Type) -> bool {
                     .iter()
                     .zip(actual_args)
                     // Instances are distinct runtime types, so type arguments
-                    // cannot differ in nullability.
+                    // cannot differ in nullability. Equal arguments are settled
+                    // at once: repeating both walks at every level of a nested
+                    // instance costs cubic time.
                     .all(|(expected, actual)| {
-                        type_compatible(expected, actual) && same_nullability(expected, actual)
+                        expected == actual
+                            || type_compatible(expected, actual)
+                                && same_nullability(expected, actual)
                     })
         }
         (Type::Enum(expected, _), Type::Enum(actual, _)) => expected == actual,
@@ -111,20 +115,27 @@ fn same_nullability(left: &Type, right: &Type) -> bool {
     if left.is_nullable() != right.is_nullable() {
         return false;
     }
-    match (left.non_nil(), right.non_nil()) {
+    // Borrow the contents: `non_nil` copies the whole type at every level.
+    fn contents(ty: &Type) -> &Type {
+        match ty {
+            Type::Nullable(inner) => inner,
+            other => other,
+        }
+    }
+    match (contents(left), contents(right)) {
         (Type::Array(left), Type::Array(right)) | (Type::Task(left), Type::Task(right)) => {
-            same_nullability(&left, &right)
+            same_nullability(left, right)
         }
         (Type::Tuple(left), Type::Tuple(right))
         | (Type::Struct(_, _, left), Type::Struct(_, _, right)) => left
             .iter()
-            .zip(&right)
+            .zip(right)
             .all(|(left, right)| same_nullability(left, right)),
         (Type::Function(left, left_result), Type::Function(right, right_result)) => {
-            same_nullability(&left_result, &right_result)
+            same_nullability(left_result, right_result)
                 && left
                     .iter()
-                    .zip(&right)
+                    .zip(right)
                     .all(|(left, right)| same_nullability(left, right))
         }
         _ => true,

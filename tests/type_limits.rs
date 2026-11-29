@@ -138,6 +138,25 @@ fn many_uses_of_a_large_type_exhaust_the_total() {
     );
 }
 
+/// Comparing nested instances once cost the fourth power of their depth, which
+/// took tens of seconds here before the annotation limit was even reached.
+#[test]
+fn nested_generic_constructors_are_compared_in_reasonable_time() {
+    let deep = format!("fn main() {{\n{}}}", chain(240, "1", "Box(@)"));
+    let started = std::time::Instant::now();
+    let error = compile_error(&deep);
+    assert!(
+        error.contains("error[E4003]: compiler type depth limit exceeded"),
+        "{error}"
+    );
+    assert!(started.elapsed().as_secs() < 15, "{:?}", started.elapsed());
+    // Nested instances still differ by the nullability of their arguments.
+    let error = compile_error(
+        "fn main() { const present: Box[Box[int]] = Box(Box(1)); const other: Box[Box[int?]] = present; }",
+    );
+    assert!(error.contains("`other` declared as"), "{error}");
+}
+
 #[test]
 fn a_generic_body_repeating_a_large_argument_is_not_built() {
     let uses: String = (0..2000)
