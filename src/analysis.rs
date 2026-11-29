@@ -8043,8 +8043,7 @@ impl<'a> Checker<'a> {
                     if !used {
                         self.discard_tail(&arm.body);
                     }
-                    // The arm tails of a partial `when` are values.
-                    if statement && *exhaustive {
+                    if statement {
                         self.statement_tail(&arm.body);
                     }
                     let ty = self.block_expecting(&arm.body, hint.as_ref());

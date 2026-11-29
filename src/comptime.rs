@@ -3594,7 +3594,7 @@ fn eval_comptime_statement_expr(
                 value,
                 arms,
                 *exhaustive,
-                *exhaustive,
+                true,
                 values,
                 context,
                 depth + 1,

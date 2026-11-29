@@ -99,8 +99,10 @@ An Error in a pattern guard is treated like such a condition in both `match` and
 `when`. No arm runs. A statement passes the Error to the surrounding lexical handler,
 or returns it from the function after cleanup, and a `match` or `when` used as a value
 is that Error. A function's tail expression is used as a value, so its Error is the
-function result. The arm tails of a `when` are values too: a nested `when ... if guard`
-that ends an arm of a `when` is that Error, as a nested `if` is.
+function result. The arm tails of a statement `match` or `when` are statements too: an
+Error condition of an `if`, or an Error guard of a `when`, that ends such an arm passes
+to the handler or returns from the function. The arm tails of a value `match` or `when`
+are values.
 
 A normal aggregate may contain an Error component: `[1 / 0, 7]` outside try is a
 normal array. Reading/using the first component observes Error; the whole array

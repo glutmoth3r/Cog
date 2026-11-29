@@ -4918,7 +4918,7 @@ impl<'a> Codegen<'a> {
                         self.validate_condition(scopes, (!statement).then_some(end))?;
                         self.out.jump(Instruction::JumpIfFalse(0), next);
                     }
-                    if statement && *exhaustive {
+                    if statement {
                         self.compile_block_with_deferred(
                             &arm.body,
                             scopes,

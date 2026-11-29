@@ -118,9 +118,10 @@ every branch join the others when execution continues: an unmatched Error scruti
 or an Error guard of a value `match` or `when`, and an Error condition of a value
 `if`, even when all branches return. An exhaustive statement `match` instead passes
 its unmatched Error to the enclosing `catch` or returns it, as a statement `if` does,
-and so does every statement `match` or `when` with a guard Error. Assignments in
-every normally completing arm of an exhaustive statement therefore prove a binding
-after it. The argument of `err::kind` and `err::message` is a value even inside `try`.
+and so does every statement `match` or `when` with a guard Error. The arm tails of a
+statement `match` or `when` are statements, so an Error that runs no branch there
+leaves in the same way. Assignments in every normally completing arm of an exhaustive
+statement therefore prove a binding after it. The argument of `err::kind` and `err::message` is a value even inside `try`.
 Fields and elements are never narrowed. Global types converge precisely, with each
 repeated analysis charged to the specialization budget.
 Conditional/match joins retain only facts common to every normally reachable exit;

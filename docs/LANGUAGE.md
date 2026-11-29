@@ -449,8 +449,10 @@ Assignments in every arm can therefore prove a variable after a statement `match
 but the unmatched Error path of a value `match` contributes no proof. An Error in a
 pattern guard of a `match` or `when` follows the same rule: a statement returns it or
 enters the `catch`, so a function can end in a guarded `match` statement whose arms all
-return, while a value yields the Error and continues. A partial `when` continues when
-its pattern does not match, including when its value is an Error.
+return, while a value yields the Error and continues. The tail of an arm of a statement
+`match` or `when` is a statement, so a nested `if` or guarded `when` there follows the
+same rules. A partial `when` continues when its pattern does not match, including when
+its value is an Error.
 
 A variable captured by a closure with `[var name]`, and a mutable global, lose their
 proofs at every call, including the calls made by `==` on structs and by custom
@@ -727,7 +729,8 @@ semantics. Arms may contain blocks or expressions and can return a value.
 
 An Error in a guard runs no arm. A `match` or `when` statement then returns the Error
 from the function or enters the enclosing `catch`; used as a value, it is that Error.
-See [Errors](ERRORS.md).
+The arm tails of a statement `match` or `when` are statements as well. See
+[Errors](ERRORS.md).
 
 Patterns support `_`, primitive int/uint/bigint/float/bool/char/str/nil types, the
 byte-buffer type `bytes`, declared enum and non-generic struct types, character and string literals, and variants. A character literal matches

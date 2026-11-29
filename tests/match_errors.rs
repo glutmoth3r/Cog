@@ -326,10 +326,33 @@ fn nested_arm() -> int {
     io::println("unreachable")!!;
     8
 }
-// The arm tails of a partial `when` are values, as for a nested `if`.
+// The arm tails of a statement `when` are statements too.
 fn when_tail() -> int {
     when Point(0) is Point { when Point(1) is Point if broken() {} }
+    io::println("unreachable")!!;
     9
+}
+fn when_if_tail() -> int {
+    when Point(0) is Point { if broken() {} }
+    io::println("unreachable")!!;
+    9
+}
+fn when_else_tail() -> int {
+    when Point(0) is int {} else { if broken() {} };
+    io::println("unreachable")!!;
+    9
+}
+fn when_tail_caught() -> int {
+    try {
+        when Point(0) is Point { when 1 is int { if broken() {} } }
+        io::println("unreachable")!!;
+        0
+    } catch(failure) { 18 }
+}
+fn when_value_tail() -> int {
+    const picked: int? = when 1 is int { if broken() { 1 } else { 2 } };
+    io::println("when value continues")!!;
+    picked ?? 0
 }
 fn looped() -> int {
     for index in 0..2 { when index is int if broken() { continue; } }
@@ -381,6 +404,10 @@ fn main() {
     show(branch());
     show(nested_arm());
     show(when_tail());
+    show(when_if_tail());
+    show(when_else_tail());
+    show(when_tail_caught());
+    show(when_value_tail());
     show(looped());
     show(value());
     show(partial_value());
@@ -396,7 +423,8 @@ fn main() {
 }
 "#;
 
-const GUARD_EXPECTED: &str = "error\nerror\nerror\n4\n5\nerror\nerror\nerror\n9\nerror\n\
+const GUARD_EXPECTED: &str = "error\nerror\nerror\n4\n5\nerror\nerror\nerror\nerror\nerror\nerror\n18\n\
+    when value continues\nerror\nerror\n\
     value continues\nerror\npartial value continues\nerror\n12\nerror\n14\n13\n\
     error\n15\n16\nerror\nIndexOutOfBounds\nindex 3 out of bounds (length 1)\n17\n";
 
@@ -481,6 +509,10 @@ fn only_a_statement_guard_error_skips_the_following_code() {
         // A partial `when` continues when the pattern or the guard fails.
         "fn f(c: bool) -> int { var x: int? = nil; when c is bool if broken() { x = 1; } x }",
         "fn f(c: bool) -> int { when c is bool if broken() { return 1; } }",
+        // The arm tails of a value `when` are values.
+        "fn f(c: bool) -> int { var x: int? = nil; const y = when c is bool { if broken() { x = 1; 0 } else { x = 2; 0 } } else { x = 3; 0 }; x }",
+        // A statement `when` still continues when nothing matches.
+        "fn f(c: bool) -> int { var x: int? = nil; when c is bool { if broken() { x = 1; } else { x = 2; } } x }",
         // An inspected Error has a value even inside `try`.
         "fn f() -> int { try { err::kind(if broken() { return 1; } else { return 2; }); } catch(e) { return 3; } }",
         "fn f() -> int { try { err::message(if broken() { return 1; } else { return 2; }); } catch(e) { return 3; } }",
@@ -496,6 +528,10 @@ fn only_a_statement_guard_error_skips_the_following_code() {
         "fn f(c: bool) -> int { when c is bool if broken() { return 1; } else { return 2; }; }",
         "fn f(c: bool) -> int { try { match c { _ if broken() => { return 1; }, _ => { return 2; } }; } catch(e) { return 3; } }",
         "fn f(c: bool) -> int { var x: int? = nil; when c is bool if broken() { x = 1; } else { x = 2; } x }",
+        // So are the arm tails of a statement `when`.
+        "fn f(c: bool) -> int { var x: int? = nil; when c is bool { if broken() { x = 1; } else { x = 2; } } else { x = 3; } x }",
+        "fn f(c: bool) -> int { var x: int? = nil; when c is bool { when c is bool if broken() { x = 1; } else { x = 2; } } else { x = 3; } x }",
+        "fn f(c: bool) -> int { when c is bool { if broken() { return 1; } else { return 2; } } else { return 3; }; }",
         "fn f(c: bool) -> int { var x: int? = nil; try { match c { _ if broken() => { x = 1; }, _ => { x = 2; } } x } catch(e) { 0 } }",
     ] {
         compile(&program(body));
@@ -511,6 +547,11 @@ fn compile_time_evaluation_treats_a_guard_error_like_the_vm() {
     PHASE fn PREFIXbranch() -> int { if true { when 1 is int if PREFIXbroken() {} } 3 }
     PHASE fn PREFIXnested_arm() -> int { match 0 { _ => { when 1 is int if PREFIXbroken() {} } } 4 }
     PHASE fn PREFIXwhen_tail() -> int { when 1 is int { when 1 is int if PREFIXbroken() {} } 5 }
+    PHASE fn PREFIXwhen_else() -> int { when 1 is bool {} else { if PREFIXbroken() {} }; 5 }
+    PHASE fn PREFIXwhen_value() -> str {
+        const picked = when 1 is int { if PREFIXbroken() { 1 } else { 2 } };
+        when picked is Error { "error value" } else { "value" }
+    }
     PHASE fn PREFIXcaught() -> int {
         try { when 1 is int if PREFIXbroken() {} return 0; } catch(failure) { return 7; }
         9
@@ -524,6 +565,7 @@ fn compile_time_evaluation_treats_a_guard_error_like_the_vm() {
     PHASE fn PREFIXseen_branch() -> str { const v = PREFIXbranch(); when v is Error { "error" } else { "value" } }
     PHASE fn PREFIXseen_nested_arm() -> str { const v = PREFIXnested_arm(); when v is Error { "error" } else { "value" } }
     PHASE fn PREFIXseen_when_tail() -> str { const v = PREFIXwhen_tail(); when v is Error { "error" } else { "value" } }
+    PHASE fn PREFIXseen_when_else() -> str { const v = PREFIXwhen_else(); when v is Error { "error" } else { "value" } }
     "#;
     assert_phases_agree(
         BODY,
@@ -533,12 +575,14 @@ fn compile_time_evaluation_treats_a_guard_error_like_the_vm() {
             "seen_branch",
             "seen_nested_arm",
             "seen_when_tail",
+            "seen_when_else",
+            "when_value",
             "caught",
             "value",
         ],
         &format!(
-            "{}value\nvalue\n7\n7\nerror value\nerror value\n",
-            "error\n".repeat(8)
+            "{}error value\nerror value\n7\n7\nerror value\nerror value\n",
+            "error\n".repeat(12)
         ),
     );
 }

@@ -314,7 +314,7 @@ fn an_error_that_skips_every_branch_leaves_no_proof() {
                 const unused = if broken() {{ c = 1; 1 }} else {{ c = 2; 2 }};
                 show(c);
                 var d: int? = nil;
-                when 0 is int {{ if broken() {{ d = 1; }} else {{ d = 2; }} }}
+                const tail = when 0 is int {{ if broken() {{ d = 1; 1 }} else {{ d = 2; 2 }} }};
                 show(d);
             }}
             "#
@@ -334,7 +334,7 @@ fn an_error_that_skips_every_branch_leaves_no_proof() {
             const y = if c || broken() { x = 1; 1 } else { x = 2; 2 }; x }"
             .into(),
         "fn f(c: bool) -> int { var x: int? = nil;
-            when 0 is int { if c { x = 1; } else { x = 2; } } else { x = 3; } x }"
+            const y = when 0 is int { if c { x = 1; 1 } else { x = 2; 2 } } else { x = 3; 3 }; x }"
             .into(),
         "fn f(c: bool) -> int { var x: int? = nil;
             const y = match 0 { _ => if c { x = 1; 1 } else { x = 2; 2 } }; x }"
