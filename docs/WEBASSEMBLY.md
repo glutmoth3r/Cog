@@ -109,7 +109,10 @@ operations. This includes `str::replace`, whose empty pattern returns
 ## Limits
 
 A call made at call depth 64 raises a runtime `CallDepthLimit` Error. This
-applies to every nested call, not only direct recursion. The compiler rejects
+applies to every nested call, not only direct recursion. The depth is fixed: the
+VM's [call frame limit](RUNTIME.md#call-frame-limit) of 10,000 and its embedding
+settings do not apply to WASI commands, so a program that recurses between 64
+calls and that limit runs on the VM but not as WASI. The compiler rejects
 more than 20,000 reachable instructions, more than 256 slots in a function frame
 (which also bounds the number of elements in one array literal), and generated
 source above 16 MiB at build time.

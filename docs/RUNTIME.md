@@ -143,6 +143,42 @@ annotated. This does not provide OS isolation or a total memory guarantee. Runti
 reference graphs, cells, Error values, and open builders cannot be serialized as
 constants. Artifacts are unsigned; no publisher authenticity is implied by loading.
 
+## Call frame limit
+
+Every run bounds its nested calls, by default to 10,000 call frames, so that
+runaway recursion ends in an error instead of exhausting memory. The default
+applies to the VM, the JIT, native executables and libraries, the CLI, the Rust
+SDK and `run_with_context`.
+
+- Direct calls, method and trait calls, function values, closures and derived
+  `Clone` each use a frame. Native functions do not, and neither do calls that
+  the optimizer inlined.
+- A program's `main` uses the first frame, so `main` calling `f(n)`, which
+  recurses down to `f(0)`, fits when `n` is at most 9,998. An async task and a
+  native library export do not count their own entry function.
+- Exceeding the limit is `ResourceLimit` (`call stack`). It ends the run with a
+  runtime error (exit status 1), closes host resources and does not run Cog
+  `defer` blocks. An async task that exceeds it completes with that Error, which
+  its awaiter receives.
+- Each async task counts its own frames. A chain of tasks that await each other
+  is not a chain of calls: the task table, capped at one million tasks, bounds
+  it, and such a chain can use several gigabytes before it fills.
+- The limit bounds the number of frames, not the memory each one holds. A
+  derived `clone` of a cyclic value stops after a few tens of megabytes, while a
+  cycle through a struct with a 1,000-element array holds about 650 MiB by the
+  time it stops.
+
+Programs whose recursion is legitimately deeper than the limit, such as a
+recursive walk or `clone` of a long linked list, need a higher bound or an
+explicit stack.
+
+Embedders set another bound with `RuntimeLimits::max_call_frames` or
+`sdk::Limits::max_call_frames`; `None` removes it. The CLI has no option for it,
+and native executables and libraries always use the default. Each execution
+counts from zero, including one that a host starts through the low-level
+interpreter API while another is running. WASI commands have their own fixed
+[call depth limit](WEBASSEMBLY.md#limits).
+
 ## Experimental Cranelift JIT
 
 The CLI enables JIT with `cog run --jit <file.cog>`; the Rust SDK exposes
@@ -161,8 +197,10 @@ runs synchronous Cog and native calls through the current execution context and
 can resume machine execution with the returned result. It also covers indexing,
 indexed writes, and length using shared VM checks. Returned Errors resume at
 the following instruction so that VM observation and propagation run once.
-Runtime metering limits also force interpretation so native code cannot bypass
-step, stack, or object quotas.
+Metering limits also force interpretation so native code cannot bypass step,
+operand, slot, object, buffer, resource, or digit quotas. The call frame limit is
+the exception: it does not disable the JIT. Compiled callees count against it,
+and a call that would exceed it returns to the VM, which reports it.
 
 APE starts with up to three probe compilations, measures compile and native
 execution time, and then uses a conservative shared speedup estimate to consider
@@ -213,18 +251,19 @@ workers. A blocking stdin read cannot be interrupted and can delay task cancella
 or execution shutdown until the host read returns. RuntimeContext is intended for
 one execution. Handles contain context identity, a slot,
 and generation; they are not OS descriptors or pointers. Slot reuse does not revive
-stale handles. Runtime quotas default to `None`, including `max_buffer_bytes`,
-`max_resources`, and `max_numeric_digits`. When configured, the buffer limit caps
+stale handles. Apart from the [call frame limit](#call-frame-limit), runtime
+quotas default to `None`, including `max_buffer_bytes`, `max_resources`, and
+`max_numeric_digits`. When configured, the buffer limit caps
 buffer-related operations, the resource limit caps live resource slots, and the
 numeric digit limit caps BigInt values and JSON integer digits. These are VM
 settings, not a total VM memory quota.
 
 Embedders can optionally set `max_buffer_bytes`, `max_resources`,
 `max_numeric_digits`, `max_steps`, `max_operand_values`, `max_call_frames`, combined
-local/global `max_slots`, and `max_heap_objects` on `RuntimeLimits`; all default to
-`None`. BigInt pushes, arithmetic, conversions, and JSON conversion enforce the
-numeric digit limit. The object limit
-applies to live managed objects in the current thread's shared Cog heap; `Value`
+local/global `max_slots`, and `max_heap_objects` on `RuntimeLimits`; all except
+`max_call_frames`, which defaults to 10,000, default to `None`. BigInt pushes,
+arithmetic, conversions, and JSON conversion enforce the numeric digit limit. The
+object limit applies to live managed objects in the current thread's shared Cog heap; `Value`
 handles retained by an embedder are roots.
 The VM traces cycles at allocation checkpoints and execution exit, and releases
 unreachable graph edges iteratively. If the top-level result contains managed
@@ -305,10 +344,10 @@ limits, with no flags or environment variables to change them:
 
 The values live in `RuntimeLimits::restricted_defaults()`. Exceeding one ends the run
 with a recoverable runtime resource-limit error (exit code 1); exceeding the output cap
-fails the write with `restricted output limit of 8 MiB exceeded`. Active limits disable
-the JIT, so restricted runs always use the VM. Unrestricted runs are unchanged and set
-no limits. Embedders keep full control through `RunContext::with_limits`; `sdk::Limits`
-still defaults to `None` for every field.
+fails the write with `restricted output limit of 8 MiB exceeded`. Metering limits disable
+the JIT, so restricted runs always use the VM. Unrestricted runs set only the default
+call frame limit. Embedders keep full control through `RunContext::with_limits`; apart
+from `max_call_frames`, every `sdk::Limits` field defaults to `None`.
 
 `run_with_context` calls `finish` on every VM exit, including terminal failure.
 Finish closes resources, flushes eligible output, invalidates handles, and is

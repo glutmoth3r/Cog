@@ -23,6 +23,17 @@ JIT V1 is successful when it can safely select work that is likely to repay comp
 - `Index` reads of a record field through a constant key complete in the runtime helper when the field exists and does not hold an Error. This also applies where the general VM bridge declines calls, as the array fast paths do. A missing field, a borrow conflict, and an Error value go through the bridge, which reports them. Field values that need a root count against the root capacity like other bridged results. Compiled callees still cannot index.
 - `src/bin/bench_jit.rs` compares matched VM and JIT-enabled integer, unsigned integer, float, enum/variant, mixed integer/float, BigInt/float, BigInt arithmetic, inline BigInt helpers, signed/unsigned BigInt division/remainder, compact mixed-representation BigInt arithmetic and overflow fallback, compact signed/unsigned BigInt comparisons, and a fixed-point Mandelbrot render. The render benchmark covers the whole bytecode path: coordinate generation, large-BigInt escape checks, pure Cog calls, and indexed `bytes::set`, then checks a pixel checksum. Its profiles and Cargo temporary files live under `target/`; set `COG_JIT_BENCH_DEBUG=1` to print JIT selection and fallback diagnostics.
 
+## Call frame limit
+
+The [call frame limit](RUNTIME.md#call-frame-limit) is the one runtime limit that
+compiled code enforces, so it applies by default without disabling the JIT or
+AOT code. A compiled callee stands for one VM frame. On entering compiled code,
+the VM passes the number of frames the limit still allows, and the invocation
+nests at most that many compiled callees, never more than 32. A call beyond the
+allowance is declined like one beyond the native depth, so the VM repeats it and
+reports the error with the same location and trace as an interpreted run. Calls
+that a compiled loop hands to the VM bridge count the frames below the loop.
+
 ## V2 synchronous call bridge
 
 - Direct calls first try the existing compiled-callee adapter for compatible
@@ -141,8 +152,9 @@ Normal dynamic fallback and runtime faults are not compiler failures. They may t
 
 Compiled code runs on the calling thread, and the runtime JIT compiles on that
 thread too. Each nested compiled call uses native stack, up to the limit of 32
-described above. Running out of stack terminates the process; it is not a Cog
-Error.
+described above. The call frame limit does not change this bound, and VM call
+frames live on the heap. Running out of stack terminates the process; it is not a
+Cog Error.
 
 **Recommendation:** give a thread that enables the JIT at least 1 MiB of stack,
 for debug and release builds. The 2 MiB default of Rust spawned threads
@@ -230,7 +242,7 @@ BigInts that fit in `i64` or `u64` use a tagged scalar payload for exact same-ty
 
 Local slots are promoted to Cranelift SSA variables across reachable OSR blocks. A `Load` reads the SSA value; a `Store` updates it and marks the local state dirty without writing the VM frame. A shared native exit block writes the locals back only when needed, before any fallback, fault, completion, or profile slice. Bytecode that cannot be reached from a valid OSR entry is not lowered. This does not rely on source `const`: both `const` and `var` locals use the same SSA path, while constants exposed by bytecode may be folded by Cranelift. APE profile version 10 invalidates measurements collected before this machine-code change.
 
-BigInt add, subtract, multiply, divide, and remainder use native integer operations when both operands have the same compact signed or unsigned representation. Results are stored in unrooted tagged slots and reconstructed as Cog BigInts when the frame returns to the VM. Checked overflow and unsupported operand representations resume before the operation with the original operands intact; unsigned subtraction can produce a negative result when it fits in `i64`. Division by zero faults through the VM; signed minimum divided by negative one resumes in the VM because its valid BigInt result does not fit in signed 64 bits. Larger BigInts and mixed compact representations also remain in the VM. Runtime limits disable JIT, so the digit-limit checks remain owned by the interpreter. String and aggregate operations also remain in the VM. Float remainder stays in the interpreter unless the target operation can reproduce Cog's exact remainder and error behavior.
+BigInt add, subtract, multiply, divide, and remainder use native integer operations when both operands have the same compact signed or unsigned representation. Results are stored in unrooted tagged slots and reconstructed as Cog BigInts when the frame returns to the VM. Checked overflow and unsupported operand representations resume before the operation with the original operands intact; unsigned subtraction can produce a negative result when it fits in `i64`. Division by zero faults through the VM; signed minimum divided by negative one resumes in the VM because its valid BigInt result does not fit in signed 64 bits. Larger BigInts and mixed compact representations also remain in the VM. Metering limits disable JIT, so the digit-limit checks remain owned by the interpreter. String and aggregate operations also remain in the VM. Float remainder stays in the interpreter unless the target operation can reproduce Cog's exact remainder and error behavior.
 
 **Acceptance:** paired benchmarks compare BigInt accumulation, multiplication, signed and unsigned division/remainder, and the signed-boundary fallback against the VM, and verify identical output before reporting timings. APE profile version 12 invalidates measurements collected before this lowering change. Treat the measured difference as local microbenchmark evidence, not a workload-wide guarantee.
 

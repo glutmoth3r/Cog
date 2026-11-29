@@ -1152,16 +1152,20 @@ impl VmCapabilities {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct RuntimeLimits {
     /// Optional per-buffer and aggregate conversion budget. `None` leaves this
     /// resource unbounded by the VM (subject to host representation and OS limits).
     pub max_buffer_bytes: Option<usize>,
     /// Optional number of managed I/O resource slots, including standard streams.
     pub max_resources: Option<usize>,
-    /// Optional execution limits. `None` preserves ordinary general-purpose runs.
+    /// Optional instruction budget for the whole run.
     pub max_steps: Option<u64>,
+    /// Optional limit on the values of one operand stack.
     pub max_operand_values: Option<usize>,
+    /// Maximum nested calls of one execution (each async task counts its own).
+    /// Defaults to 10,000, so that runaway recursion ends in a resource-limit
+    /// error. `None` leaves recursion bounded only by available memory.
     pub max_call_frames: Option<usize>,
     /// Combined local/global slots, across all active call frames.
     pub max_slots: Option<usize>,
@@ -1170,21 +1174,38 @@ pub struct RuntimeLimits {
     /// Optional limit for arbitrary-precision integer decimal digits.
     pub max_numeric_digits: Option<usize>,
 }
+/// The call frame limit is the only limit that applies unless a host sets it.
+impl Default for RuntimeLimits {
+    fn default() -> Self {
+        Self {
+            max_buffer_bytes: None,
+            max_resources: None,
+            max_steps: None,
+            max_operand_values: None,
+            max_call_frames: Some(Self::DEFAULT_MAX_CALL_FRAMES),
+            max_slots: None,
+            max_heap_objects: None,
+            max_numeric_digits: None,
+        }
+    }
+}
 impl RuntimeLimits {
     /// Maximum bytes of standard output a restricted CLI run may produce.
     pub const RESTRICTED_MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+    const DEFAULT_MAX_CALL_FRAMES: usize = 10_000;
 
     /// Fixed default limits applied by `cog run --restricted` and
     /// `cog eval --restricted`. Embedders choose their own limits through
-    /// `RunContext::with_limits`; the unrestricted CLI sets none. Any active
-    /// limit disables the JIT, so restricted runs use the VM.
+    /// `RunContext::with_limits`; the unrestricted CLI only keeps the default
+    /// call frame limit. Metering limits disable the JIT, so restricted runs use
+    /// the VM.
     pub const fn restricted_defaults() -> Self {
         Self {
             max_buffer_bytes: Some(16 * 1024 * 1024),
             max_resources: Some(16),
             max_steps: Some(200_000_000),
             max_operand_values: Some(1_000_000),
-            max_call_frames: Some(10_000),
+            max_call_frames: Some(Self::DEFAULT_MAX_CALL_FRAMES),
             max_slots: Some(1_000_000),
             max_heap_objects: Some(1_000_000),
             max_numeric_digits: Some(10_000),
@@ -1198,15 +1219,22 @@ impl RuntimeLimits {
         self.max_buffer_bytes.unwrap_or(usize::MAX)
     }
 
-    pub(crate) fn any_active(&self) -> bool {
+    /// Whether a limit is set that only the interpreter enforces. Compiled code
+    /// enforces `max_call_frames` itself, so that limit does not count.
+    pub(crate) fn requires_interpreter(&self) -> bool {
         self.max_buffer_bytes.is_some()
             || self.max_resources.is_some()
             || self.max_steps.is_some()
             || self.max_operand_values.is_some()
-            || self.max_call_frames.is_some()
             || self.max_slots.is_some()
             || self.max_heap_objects.is_some()
             || self.max_numeric_digits.is_some()
+    }
+
+    /// Calls that may still nest below a frame `depth` calls deep.
+    pub(crate) fn call_headroom(&self, depth: usize) -> usize {
+        self.max_call_frames
+            .map_or(usize::MAX, |limit| limit.saturating_sub(depth))
     }
 }
 

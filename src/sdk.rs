@@ -391,6 +391,8 @@ pub struct Limits {
     pub max_numeric_digits: Option<usize>,
     pub max_steps: Option<u64>,
     pub max_operand_values: Option<usize>,
+    /// Maximum nested calls of one execution. Defaults to 10,000; `None`
+    /// removes the bound.
     pub max_call_frames: Option<usize>,
     pub max_slots: Option<usize>,
     pub max_heap_objects: Option<usize>,
@@ -404,7 +406,7 @@ impl Default for Limits {
             max_numeric_digits: limits.max_numeric_digits,
             max_steps: None,
             max_operand_values: None,
-            max_call_frames: None,
+            max_call_frames: limits.max_call_frames,
             max_slots: None,
             max_heap_objects: None,
         }
@@ -464,7 +466,8 @@ impl<'a> RunContext<'a> {
         self
     }
     /// Enable Cog's experimental adaptive Cranelift JIT for eligible loops.
-    /// Any configured runtime limit keeps execution in the interpreter.
+    /// Compiled code enforces `max_call_frames`; any other configured runtime
+    /// limit keeps execution in the interpreter.
     pub fn with_jit(mut self, enabled: bool) -> Self {
         self.inner.configure_jit(enabled, None, false);
         self

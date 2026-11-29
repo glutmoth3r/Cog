@@ -298,6 +298,9 @@ struct JitExecutionContext<'a, 'bridge> {
     call_frames: Vec<Box<JitCallFrame>>,
     /// Number of compiled callees currently active on the native stack.
     call_depth: usize,
+    /// Compiled callees that may be active at once: `MAX_JIT_CALL_DEPTH`, or
+    /// fewer when the VM frames below leave less of the call frame limit.
+    max_call_depth: usize,
     bridge: Option<&'a mut RuntimeBridge<'bridge>>,
     /// The bridge refuses Cog calls for this program, so a failed compiled
     /// call leaves the function instead of being repeated.
@@ -325,6 +328,7 @@ impl<'a> JitExecutionContext<'a, '_> {
             deferred_calls: BTreeMap::new(),
             call_frames: Vec::new(),
             call_depth: 0,
+            max_call_depth: MAX_JIT_CALL_DEPTH,
             bridge: None,
             bridge_declines_calls: false,
             arguments: Vec::new(),
@@ -906,6 +910,7 @@ impl JitState {
         operand_base: usize,
         captures: &crate::interpreter::CaptureValues,
         propagation_pending: &mut bool,
+        headroom: usize,
         debug: bool,
         owner: &Rc<()>,
         bridge: &mut RuntimeBridge<'_>,
@@ -962,6 +967,7 @@ impl JitState {
             },
         );
         runtime.owner = Some(owner);
+        runtime.max_call_depth = headroom.min(MAX_JIT_CALL_DEPTH);
         // Calls that miss the compiled-callee adapter are counted so a later
         // OSR entry can use the callee once it has been compiled.
         runtime.profile_fallback_calls = self.compiler.is_some();
@@ -1174,6 +1180,7 @@ impl JitState {
         operand_base: usize,
         captures: &crate::interpreter::CaptureValues,
         propagation_pending: &mut bool,
+        headroom: usize,
         debug: bool,
     ) -> Option<JitExit> {
         let plan = Arc::clone(self.plans.get(&entry)?);
@@ -1227,6 +1234,7 @@ impl JitState {
                 aot_entries: &self.aot_entries,
             },
         );
+        runtime.max_call_depth = headroom.min(MAX_JIT_CALL_DEPTH);
         let runtime_context = (&mut runtime as *mut JitExecutionContext<'_, '_>).cast();
         let mut roots = Vec::new();
         let mut jit_locals = vec![JitSlot::default(); plan.local_count];
@@ -3562,7 +3570,11 @@ unsafe fn invoke_compiled_callee(
     // SAFETY (for every `context_ptr` access below): the context is live for
     // the whole invocation and each access is a short borrow that ends before
     // the native callee runs or after it returned.
-    if arity > MAX_JIT_CALL_ARGS || unsafe { (*context_ptr).call_depth } >= MAX_JIT_CALL_DEPTH {
+    // A compiled callee stands for a VM frame. Past the frame limit the VM
+    // repeats the call and reports it.
+    if arity > MAX_JIT_CALL_ARGS
+        || unsafe { (*context_ptr).call_depth >= (*context_ptr).max_call_depth }
+    {
         return None;
     }
     // Nested failures unwind to the call made by the VM-entered function, so
@@ -8002,6 +8014,7 @@ ret
                     0,
                     &crate::interpreter::CaptureValues::default(),
                     &mut false,
+                    usize::MAX,
                     false,
                     &std::rc::Rc::new(()),
                     &mut |_, _, _| panic!("failed compilation cannot enter the bridge"),
@@ -8268,6 +8281,17 @@ ret
         entry: usize,
         argument: i64,
     ) -> (Option<JitExit>, usize, Vec<Value>) {
+        call_compiled_within(jit, artifact, entry, argument, usize::MAX)
+    }
+
+    /// `headroom` is what the call frame limit leaves for compiled callees.
+    fn call_compiled_within(
+        jit: &mut JitState,
+        artifact: &CompiledProgram,
+        entry: usize,
+        argument: i64,
+        headroom: usize,
+    ) -> (Option<JitExit>, usize, Vec<Value>) {
         jit.candidates.get_mut(&entry).unwrap().retry_after_calls = 0;
         let mut pc = entry;
         let mut locals = Vec::new();
@@ -8282,6 +8306,7 @@ ret
             0,
             &crate::interpreter::CaptureValues::default(),
             &mut false,
+            headroom,
             false,
         );
         (exit, pc, stack)
@@ -8353,6 +8378,31 @@ ret
             matches!(stack[..], [Value::Int(value)] if value == MAX_JIT_CALL_DEPTH as i64 + 7),
             "{stack:?}"
         );
+    }
+
+    #[test]
+    fn compiled_recursion_stays_within_the_remaining_call_frames() {
+        let artifact = crate::parser::assemble(NESTED_CALLS).unwrap();
+        let mut jit = JitState::new(&artifact, None).unwrap();
+        let down = callable_entries(&artifact)[3];
+        force_call_compiled(&mut jit, &artifact, down);
+        let call_pc = (down..artifact.instructions.len())
+            .find(|pc| matches!(artifact.instructions[*pc], Instruction::Call(..)))
+            .unwrap();
+
+        // `down(10)` nests ten calls below the frame the VM entered.
+        let (exit, _, stack) = call_compiled_within(&mut jit, &artifact, down, 10, 10);
+        assert_eq!(exit, Some(JitExit::Completed));
+        assert!(matches!(stack[..], [Value::Int(10)]), "{stack:?}");
+        for headroom in [9, 1, 0] {
+            let (exit, _, stack) = call_compiled_within(&mut jit, &artifact, down, 10, headroom);
+            assert_eq!(exit, Some(JitExit::ResumeAt { pc: call_pc }), "{headroom}");
+            assert!(matches!(stack[..], [Value::Int(9)]), "{stack:?}");
+        }
+        // The native stack bound still applies to a larger allowance.
+        let deep = MAX_JIT_CALL_DEPTH as i64 + 8;
+        let (exit, _, _) = call_compiled_within(&mut jit, &artifact, down, deep, usize::MAX);
+        assert_eq!(exit, Some(JitExit::ResumeAt { pc: call_pc }));
     }
 
     const CLOSURE_CALLS: &str = "call main 0
@@ -8458,6 +8508,7 @@ ret
             0,
             &crate::interpreter::CaptureValues::default(),
             &mut false,
+            usize::MAX,
             false,
             program_owner,
             &mut |_, _, _| {
@@ -8608,6 +8659,7 @@ ret
                 0,
                 &crate::interpreter::CaptureValues::default(),
                 &mut false,
+                usize::MAX,
                 false,
                 &owner,
                 &mut |_, operands, _| {
@@ -8741,6 +8793,7 @@ ret
             0,
             &crate::interpreter::CaptureValues::default(),
             &mut false,
+            usize::MAX,
             false,
             &Rc::new(()),
             &mut |_, operands, _| {
@@ -8813,6 +8866,7 @@ ret
                 0,
                 &crate::interpreter::CaptureValues::default(),
                 &mut false,
+                usize::MAX,
                 false,
                 &Rc::new(()),
                 &mut |_, _, _| BridgeOutcome::Unsupported("test bridge"),

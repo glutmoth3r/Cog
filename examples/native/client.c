@@ -24,6 +24,13 @@ int main(int argc, char **argv) {
     assert(cog_export_add(context, INT64_MAX, 1, &result) == COG_NATIVE_ERROR);
     assert(result == 42);
     assert(cog_export_add(context, 1, 2, NULL) == COG_NATIVE_FAILURE);
+    /* An export may nest 10,000 calls below itself. */
+    assert(cog_export_depth(context, 10000, &result) == COG_NATIVE_OK);
+    assert(result == 10000);
+    assert(cog_export_depth(context, 10001, &result) == COG_NATIVE_ERROR);
+    assert(cog_export_depth(context, INT64_MAX, &result) == COG_NATIVE_ERROR);
+    assert(result == 10000);
+    assert(cog_export_add(context, 20, 22, &result) == COG_NATIVE_OK);
     pthread_t thread;
     assert(pthread_create(&thread, NULL, wrong_thread, context) == 0);
     assert(pthread_join(thread, NULL) == 0);

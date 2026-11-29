@@ -1,5 +1,6 @@
 //! Fixed default runtime limits applied by `cog run --restricted` and
-//! `cog eval --restricted`. Unrestricted runs keep their unlimited defaults.
+//! `cog eval --restricted`. Unrestricted runs only keep the default call frame
+//! limit.
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -109,15 +110,23 @@ fn restricted_eval_still_evaluates_normal_expressions() {
 }
 
 #[test]
-fn restricted_call_frame_limit_does_not_apply_to_unrestricted_runs() {
-    let restricted = run_source(DEEP_RECURSION, true);
-    assert_resource_limit(&restricted, "runtime resource limit: call stack");
-    let unrestricted = run_source(DEEP_RECURSION, false);
-    assert!(
-        !stderr(&unrestricted).contains("runtime resource limit: call stack"),
-        "{}",
-        stderr(&unrestricted)
-    );
+fn the_call_frame_limit_applies_to_restricted_and_unrestricted_runs() {
+    for restricted in [true, false] {
+        let output = run_source(DEEP_RECURSION, restricted);
+        assert_resource_limit(&output, "runtime resource limit: call stack");
+    }
+}
+
+#[test]
+fn unrestricted_runs_do_not_apply_the_other_restricted_limits() {
+    // Doubling reaches 32 MiB in one string.
+    let source = "fn main() { var s = \"ab\"; var i = 0; while i < 24 { s = (s + s)!!; i += 1; } \
+                  io::println(s.len())!!; }";
+    let restricted = run_source(source, true);
+    assert_resource_limit(&restricted, "runtime resource limit: str");
+    let unrestricted = run_source(source, false);
+    assert!(unrestricted.status.success(), "{}", stderr(&unrestricted));
+    assert_eq!(unrestricted.stdout, b"33554432\n");
 }
 
 // The step limit is 200,000,000 instructions, about 30 seconds in debug builds.

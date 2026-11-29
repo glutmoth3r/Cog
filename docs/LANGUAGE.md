@@ -987,7 +987,8 @@ Cloning an array, a tuple, or a struct with a derived `Clone` works as follows:
   leave the clone as they leave any call, and the partial copy is discarded.
 - More than 64 nested arrays or tuples, or a cycle among them, produce
   `ResourceLimit` before any implementation runs. A cycle that passes through
-  `Clone` implementations or derived structs recurses until the call stack limit
+  `Clone` implementations or derived structs recurses until the
+  [call frame limit](RUNTIME.md#call-frame-limit), 10,000 frames by default,
   stops the program.
 
 The copy is writable only where its parts are new: a method that returns `self`,

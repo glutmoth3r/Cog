@@ -446,7 +446,7 @@ fn optional_execution_limits_bound_loops_recursion_stack_and_slots() {
     assert_eq!(defaults.max_buffer_bytes, None);
     assert_eq!(defaults.max_resources, None);
     assert_eq!(defaults.max_steps, None);
-    assert_eq!(defaults.max_call_frames, None);
+    assert_eq!(defaults.max_call_frames, Some(10_000));
     assert_eq!(defaults.max_operand_values, None);
     assert_eq!(defaults.max_slots, None);
     let sdk_defaults = cog::sdk::Limits::default();

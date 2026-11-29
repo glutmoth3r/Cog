@@ -129,9 +129,11 @@ This reentry guard covers SDK v1 entry points; direct calls to the public
 low-level `cog::interpreter` API are outside that guard.
 
 Default permissions provide normal process authority. Optional `Permissions` and
-`Limits` configure host policy and VM counters. All `Limits` fields default to
-`None`, including `max_buffer_bytes` and `max_resources`; set `Some(n)` to opt into
-those VM quotas. The resource count includes standard stream slots. Declared
+`Limits` configure host policy and VM counters. `max_call_frames` defaults to
+10,000 ([call frame limit](RUNTIME.md#call-frame-limit)); set it to `Some(n)` for
+another bound or `None` to remove it. Every other field defaults to `None`,
+including `max_buffer_bytes` and `max_resources`; set `Some(n)` to opt into those
+VM quotas. The resource count includes standard stream slots. Declared
 plugin effects are checked before invocation; checked host I/O also checks its
 permissions. Native code can
 make OS calls independently: these flags are not an OS sandbox. Limits do not
@@ -159,8 +161,9 @@ program.run_in(&mut context)?;
 
 The experimental Cranelift JIT is opt-in with `RunContext::with_jit(true)`.
 `with_jit_profile_path` selects its advisory APE profile, and
-`with_jit_debug(true)` prints selection and fallback diagnostics. Configured
-runtime limits keep execution in the interpreter. A synchronous import called
+`with_jit_debug(true)` prints selection and fallback diagnostics. Compiled code
+enforces `max_call_frames`; any other configured runtime limit keeps execution in
+the interpreter. A synchronous import called
 from compiled code uses the usual linked dispatch, including permission
 checks, native Errors, and callback-scoped handles. Programs retain their
 linked native library for the lifetime of the import.

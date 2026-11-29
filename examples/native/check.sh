@@ -114,6 +114,29 @@ diff -u <(sed -n '/^error: runtime error/,$p' "$out/vm-error" | sed '1s/^error: 
 grep -Eq 'origin: .*work at .*error\.cog:[0-9]+:[0-9]+' "$out/aot-error"
 grep -Eq 'called from .*main at .*error\.cog:[0-9]+:[0-9]+' "$out/aot-error"
 
+# Compiled code keeps the default call frame limit and reports it like the VM.
+cp examples/native/recursion.cog "$out"
+"$cli" build --native "$out/recursion.cog" -o "$out/recursion"
+for mode in vm jit; do
+    flags=()
+    if [[ "$mode" == jit ]]; then flags=(--jit); fi
+    if "$cli" run --color never "${flags[@]}" "$out/recursion.cog" > "$out/$mode" 2> "$out/$mode-error"; then
+        exit 1
+    fi
+done
+if COG_AOT_TRACE=1 "$out/recursion" > "$out/aot" 2> "$out/trace"; then
+    exit 1
+fi
+cmp "$out/vm" "$out/jit"
+cmp "$out/vm" "$out/aot"
+printf '750000\n' | cmp - "$out/aot"
+grep -Eq '\[aot\] function=.*backedges=[1-9]' "$out/trace"
+diff -u <(sed -n '/^error: runtime error/,$p' "$out/vm-error" | sed '1s/^error: //') \
+    <(sed -n '/^runtime error/,$p' "$out/trace")
+grep -Eq '^runtime error at .*recursion\.cog:[0-9]+:[0-9]+: runtime resource limit: call stack' "$out/trace"
+diff -u <(sed -n '/^error: runtime error/,$p' "$out/vm-error") \
+    <(sed -n '/^error: runtime error/,$p' "$out/jit-error")
+
 "$cli" build --native "$out/cleanup.cog" -o "$out/cleanup"
 "$cli" run "$out/cleanup.cog" > "$out/vm"
 COG_AOT_TRACE=1 "$out/cleanup" > "$out/aot" 2> "$out/trace"
@@ -139,7 +162,8 @@ grep -Eq 'native link failed:.*|undefined reference' "$out/failed"
 mkdir -p "$out/library/src"
 printf 'package "arithmetic" version="0.1.0" kind="library"\n' > "$out/library/package.kdl"
 cp examples/native/library.cog "$out/library/src/lib.cog"
-"$cli" build --lib "$out/library" --export add --export divide -o "$out/libarithmetic.so"
+"$cli" build --lib "$out/library" --export add --export divide --export depth \
+    -o "$out/libarithmetic.so"
 "$cc" -std=c11 -Wall -Wextra -Werror -pthread -I "$out" examples/native/client.c \
     -L "$out" -Wl,-rpath,"$out" -larithmetic -ldl -o "$out/client"
 cp "$out/libarithmetic.so" "$out/second.so"

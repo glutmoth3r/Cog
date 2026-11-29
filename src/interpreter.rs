@@ -336,7 +336,7 @@ impl VmExecutionPlan {
         halt_error_pc: &mut Option<usize>,
         callers: &[CallFrame],
     ) -> Result<Option<JitExit>, RuntimeError> {
-        if !context.jit_enabled || context.limits.any_active() {
+        if !context.jit_enabled || context.limits.requires_interpreter() {
             return Ok(None);
         }
 
@@ -356,6 +356,7 @@ impl VmExecutionPlan {
             return Ok(None);
         };
         let debug = context.jit_debug;
+        let headroom = context.limits.call_headroom(callers.len());
         let mut scratch = BridgeScratch::default();
         let mut fatal = None;
         let mut bridge = |pc, operands: &mut Vec<Value>, mut pending| {
@@ -458,6 +459,7 @@ impl VmExecutionPlan {
             operand_base,
             captures,
             propagation_pending,
+            headroom,
             debug,
             owner,
             &mut bridge,
@@ -487,8 +489,9 @@ impl VmExecutionPlan {
         captures: &CaptureValues,
         propagation_pending: &mut bool,
         context: &RuntimeContext<'_>,
+        depth: usize,
     ) -> Option<JitExit> {
-        if !context.jit_enabled || context.limits.any_active() {
+        if !context.jit_enabled || context.limits.requires_interpreter() {
             return None;
         }
 
@@ -517,6 +520,7 @@ impl VmExecutionPlan {
             operand_base,
             captures,
             propagation_pending,
+            context.limits.call_headroom(depth),
             context.jit_debug,
         )
     }
@@ -3972,8 +3976,9 @@ fn reserve_cleanup_roots(stack: &mut Vec<Value>, counts: [usize; 4]) -> Result<(
     stack.try_reserve_exact(additional).map_err(|_| failure())
 }
 
-fn reserve_frame(frames: &mut Vec<CallFrame>, limit: Option<usize>) -> Result<(), RuntimeError> {
-    if limit.is_some_and(|limit| frames.len() >= limit) {
+/// `limit` is `usize::MAX` when no call frame limit applies.
+fn reserve_frame(frames: &mut Vec<CallFrame>, limit: usize) -> Result<(), RuntimeError> {
+    if frames.len() >= limit {
         return Err(RuntimeError::ResourceLimit {
             resource: "call stack",
         });
@@ -5121,6 +5126,8 @@ fn execute_vm(
         }
     };
     let bridge_callers = bridge.as_ref().map_or(&[][..], |entry| entry.callers);
+    // A bridged call continues the stack of the compiled loop that made it.
+    let frame_limit = context.limits.call_headroom(bridge_callers.len());
     let mut suspended = false;
     let mut result = (|| -> Result<Value, RuntimeError> {
         if let Some(outcome) = resume_outcome {
@@ -5158,6 +5165,7 @@ fn execute_vm(
                     &captures,
                     &mut propagation_pending,
                     context,
+                    call_stack.len(),
                 );
             }
         }
@@ -6297,7 +6305,7 @@ fn execute_vm(
                             op: "call",
                         })));
                     } else {
-                        reserve_frame(&mut call_stack, context.limits.max_call_frames)?;
+                        reserve_frame(&mut call_stack, frame_limit)?;
                         call_stack.push((
                             pc + 1,
                             bp,
@@ -6324,6 +6332,7 @@ fn execute_vm(
                                 &captures,
                                 &mut propagation_pending,
                                 context,
+                                call_stack.len(),
                             )
                         {
                             pc = match exit {
@@ -6496,7 +6505,7 @@ fn execute_vm(
                                         RuntimeError::TypeMismatch { op: "call" },
                                     )));
                                 } else {
-                                    reserve_frame(&mut call_stack, context.limits.max_call_frames)?;
+                                    reserve_frame(&mut call_stack, frame_limit)?;
                                     call_stack.push((
                                         pc + 1,
                                         bp,
@@ -6540,7 +6549,7 @@ fn execute_vm(
                                         RuntimeError::TypeMismatch { op: "call" },
                                     )));
                                 } else {
-                                    reserve_frame(&mut call_stack, context.limits.max_call_frames)?;
+                                    reserve_frame(&mut call_stack, frame_limit)?;
                                     call_stack.push((
                                         pc + 1,
                                         bp,

@@ -2426,7 +2426,7 @@ ret
 }
 
 #[test]
-fn resource_limits_keep_nested_and_closure_calls_in_the_vm() {
+fn the_frame_limit_bounds_nested_and_closure_calls_under_the_jit() {
     let source = r#"
         @!include("std") use io;
         @inline("never")
@@ -2448,10 +2448,11 @@ fn resource_limits_keep_nested_and_closure_calls_in_the_vm() {
         .join("target")
         .join(format!("jit-call-limits-{}.json", std::process::id()));
     let _ = std::fs::remove_file(&profile);
-    let run = |jit| {
+    let run = |jit, max_steps| {
         let mut output = Vec::new();
         let mut context = RuntimeContext::new(&mut output, VmCapabilities::default());
         context.limits.max_call_frames = Some(100);
+        context.limits.max_steps = max_steps;
         context.configure_jit(jit, jit.then_some(profile.as_path()), false);
         let result = interpreter::run_with_context(&artifact, &mut context)
             .map(|_| ())
@@ -2459,10 +2460,13 @@ fn resource_limits_keep_nested_and_closure_calls_in_the_vm() {
         drop(context);
         (result, output)
     };
-    let vm = run(false);
+    let vm = run(false, None);
     assert!(vm.0.is_err(), "{vm:?}");
-    assert_eq!(run(true), vm);
-    assert!(!profile.exists(), "limited runs must not enable the JIT");
+    assert_eq!(run(true, Some(u64::MAX)), vm);
+    assert!(!profile.exists(), "metered runs must not enable the JIT");
+    assert_eq!(run(true, None), vm);
+    assert!(profile.exists(), "a frame limit must not disable the JIT");
+    std::fs::remove_file(&profile).unwrap();
 }
 
 #[test]

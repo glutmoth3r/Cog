@@ -1,0 +1,20 @@
+@!include("std")
+use io;
+
+@inline("never")
+fn depth(n: int) -> int {
+    if n == 0 { 0 } else { depth(n - 1) + 1 }
+}
+
+fn main() -> nil {
+    // A hot compiled loop of recursive calls, then a recursion past the call
+    // frame limit.
+    var index = 0;
+    var total = 0;
+    while index < 100000 {
+        total = total + depth(index % 16)!!;
+        index += 1;
+    }
+    io::println(total)!!;
+    io::println(depth(100000))!!;
+}

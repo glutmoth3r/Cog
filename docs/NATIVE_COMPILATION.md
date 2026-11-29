@@ -27,6 +27,11 @@ process exit status after cleanup, using its low eight bits. Every other `main`
 uses status 0 after a successful run, and unhandled runtime failures use status
 1.
 
+Native executables and library calls apply the default
+[call frame limit](RUNTIME.md#call-frame-limit) of 10,000, like the VM, and have
+no setting for it. A library export may nest 10,000 calls below itself; a call
+that needs more returns `COG_NATIVE_ERROR`.
+
 Native builds use standard project discovery, lock resolution, build inputs,
 the frontend, optimizer, and bytecode verifier. For a project with multiple
 applications, `--target` selects the application from `build.kdl`. Native

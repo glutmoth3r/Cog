@@ -192,11 +192,24 @@ array and tuple type contracts.
 - Mutation analysis applies the effects of the selected methods and makes the
   result alias whatever they return. `Clone` alone never proves a fresh result.
 - Recursion through implementations or derived structs is ordinary recursion,
-  bounded by the call stack limit.
+  bounded by the call frame limit.
 - VM, JIT, and native AOT run the same bytecode. The traversal is a compiler-private
   native and needs no new instruction or artifact format. WASI rejects it, so it
   supports only a direct or nilable call of one implementation. Compile-time code
   cannot call implementations.
+
+## Implemented: call frame limit
+
+- Every VM, JIT and native AOT execution bounds its nested calls, to 10,000 frames
+  unless an embedder sets another bound or removes it.
+- A call that exceeds the bound is `ResourceLimit` (`call stack`). Compiled code
+  reports it at the same call, with the same trace, as the interpreter.
+- A call frame limit alone does not disable compiled code.
+- Each async task has its own frames. Chains of awaiting tasks are bounded by the
+  task table instead.
+- WASI commands keep their separate fixed depth of 64.
+
+See [call frame limit](RUNTIME.md#call-frame-limit).
 
 ## Current limitations: fixed-size arrays and trait associated types
 

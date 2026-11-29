@@ -80,8 +80,11 @@ does not grow the Rust call stack; ordinary synchronous calls and native/plugin 
 remain on the current VM turn.
 
 The worker pool starts on first use, has four threads, and accepts up to 128 queued
-jobs. The task table is capped at one million handles. These limits bound scheduler
-and host-thread use, but do not bound whole-process memory. Existing synchronous I/O
+jobs. The task table is capped at one million handles. Each task has its own
+[call frames](RUNTIME.md#call-frame-limit), bounded like those of a synchronous
+run; a chain of tasks awaiting each other is bounded only by the task table.
+These limits bound scheduler and host-thread use, but do not bound whole-process
+memory. Existing synchronous I/O
 and plugin calls may still block the executor. Async operations do not make CPU-bound
 Cog code parallel.
 
